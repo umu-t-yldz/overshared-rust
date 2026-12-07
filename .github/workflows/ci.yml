@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Core builds and tests on Linux with no C/system dependencies (the pure-Rust SMB stack).
+  linux:
+    name: Linux (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  # The optional libsmbclient backend (Linux only, behind the `smb` feature).
+  linux-smb-feature:
+    name: Linux (libsmbclient feature)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libsmbclient
+        run: sudo apt-get update && sudo apt-get install -y libsmbclient-dev
+      - name: Build with smb feature
+        run: cargo build --features smb
+
+  # Windows uses the GNU toolchain (no Visual Studio Build Tools), matching the dev box.
+  windows-gnu:
+    name: Windows (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C link-self-contained=yes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --target x86_64-pc-windows-gnu
+      # Live SMB tests (examples/*, the localhost negotiate test) need a server and are skipped
+      # in CI; the hermetic unit tests run everywhere.
+      - name: Test (unit)
+        run: cargo test --workspace --target x86_64-pc-windows-gnu

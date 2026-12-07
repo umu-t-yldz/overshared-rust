@@ -1,0 +1,10 @@
+# Building on a Windows host with the GNU toolchain + a UCRT MinGW (e.g. WinLibs):
+# force Rust's bundled "self-contained" MinGW CRT/import-libs so linking does not depend
+# on the external MinGW's (possibly ABI-mismatched) libraries. Target-scoped, so Linux is
+# unaffected.
+#
+# NOTE: target.rustflags here is NOT applied to proc-macro / build-script crates, which
+# also need self-contained linking on this box. Use `.\build.ps1` (sets RUSTFLAGS in the
+# environment) to build on Windows. This block still helps direct `cargo` invocations.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

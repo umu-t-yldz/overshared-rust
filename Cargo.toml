@@ -1,0 +1,69 @@
+# The project is a Cargo workspace. The original single-crate `sharemapper` package stays
+# at the root (binary + current library) while the design's dedicated crates are added under
+# `crates/` and migrated into incrementally. Build everything with `cargo build`, or a single
+# crate with `cargo build -p sm-auth`.
+[workspace]
+members = ["crates/sm-auth", "crates/sm-smb", "crates/sm-secrets"]
+resolver = "2"
+
+[package]
+name = "sharemapper"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform SMB share discovery, enumeration and risk analysis (Rust rewrite of ShareMapper)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "sharemapper"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# LDAP over plaintext/389 for AD computer discovery. TLS/LDAPS is added later behind a
+# feature so the default build stays free of C/crypto build dependencies (compiles on
+# windows-gnu without a C toolchain).
+ldap3 = { version = "0.11", default-features = false, features = ["sync"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+thiserror = "1"
+log = "0.4"
+env_logger = "0.11"
+# Secret/credential extraction engine (pure-Rust, no C deps); shared workspace crate.
+sm-secrets = { path = "crates/sm-secrets" }
+# Credential model + pure-Rust SMB2/3 client (remote auth, pass-the-hash, cross-platform).
+sm-auth = { path = "crates/sm-auth" }
+sm-smb = { path = "crates/sm-smb" }
+# Small runtime to drive the async pure-Rust SMB client from the sync enumerator trait.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+
+# SMB share + ACL enumeration backend. libsmbclient is a C library present on Linux
+# (libsmbclient-dev); gate it behind a feature so the core compiles everywhere.
+[dependencies.pavao]
+version = "0.2"
+optional = true
+
+# Windows-native SMB backend (NetShareEnum + share-ACL parsing). Built automatically on
+# Windows targets; used by default there unless the libsmbclient `smb` feature is on.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Storage_FileSystem",
+] }
+
+[features]
+default = []
+# Enable the libsmbclient-backed SMB enumerator (build on Linux with libsmbclient installed):
+#   cargo build --features smb
+smb = ["dep:pavao"]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

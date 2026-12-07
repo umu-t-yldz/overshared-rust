@@ -1,0 +1,119 @@
+//! SMB2 authenticated session setup.
+//!
+//! Drives the two-leg SESSION_SETUP exchange, carrying NTLM tokens produced by [`crate::ntlm`]
+//! and driven by an [`sm_auth::Credential`]. On success the connection carries the session id
+//! and the exported session key (for later signing).
+//!
+//! Credential mapping handled here: `Password` (NT hash derived from the plaintext) and
+//! `NtlmHash` (pass-the-hash — the hash is used directly). `CurrentContext`/`Anonymous`/
+//! `Kerberos` return [`SessionError::Unsupported`] for now (Kerberos arrives via `sspi`).
+
+use sm_auth::Credential;
+
+use crate::ntlm::{self, Challenge};
+use crate::transport::{Connection, SmbError};
+use crate::wire::{self, Command, SessionSetupRequest, SessionSetupResponse};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Smb(#[from] SmbError),
+    #[error("wire: {0}")]
+    Wire(#[from] wire::WireError),
+    #[error("ntlm: {0}")]
+    Ntlm(#[from] ntlm::NtlmError),
+    #[error("authentication failed (logon failure)")]
+    LogonFailure,
+    #[error("access denied")]
+    AccessDenied,
+    #[error("unexpected status 0x{0:08x} during session setup")]
+    UnexpectedStatus(u32),
+    #[error("credential type {0} not supported by the NTLM path")]
+    Unsupported(&'static str),
+    #[error("server did not issue a challenge")]
+    NoChallenge,
+}
+
+type Result<T> = std::result::Result<T, SessionError>;
+
+const WORKSTATION: &str = "SHAREMAPPER";
+
+/// Extract the NT hash + principal from a credential for the NTLM path.
+fn ntlm_material(cred: &Credential) -> Result<([u8; 16], String, String)> {
+    match cred {
+        Credential::Password {
+            principal,
+            password,
+        } => {
+            let nt = ntlm::nt_hash(password.expose());
+            Ok((nt, principal.user.clone(), principal.domain.clone()))
+        }
+        Credential::NtlmHash { principal, nt } => Ok((
+            *nt.as_bytes(),
+            principal.user.clone(),
+            principal.domain.clone(),
+        )),
+        Credential::CurrentContext => Err(SessionError::Unsupported("current-context")),
+        Credential::Anonymous => Err(SessionError::Unsupported("anonymous")),
+        Credential::Kerberos { .. } => Err(SessionError::Unsupported("kerberos")),
+    }
+}
+
+/// Authenticate `conn` (already NEGOTIATEd) with `cred` via NTLMv2. On success `conn.session_id`
+/// and `conn.session_key` are populated.
+pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()> {
+    let (nt, user, domain) = ntlm_material(cred)?;
+
+    // Leg 1: send the NTLM NEGOTIATE (type-1) as the security buffer.
+    let negotiate = ntlm::build_negotiate();
+    let req = SessionSetupRequest {
+        security_mode: wire::security_mode::SIGNING_ENABLED as u8,
+        security_buffer: &negotiate,
+    };
+    let header = conn.request_header(Command::SessionSetup, 0);
+    let mut body = wire::Writer::new();
+    req.encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let (status, session_id) = wire::peek_status_session(&msg)?;
+    if status != wire::status::MORE_PROCESSING_REQUIRED {
+        return Err(classify(status));
+    }
+    // The server assigns the session id here; echo it on the next leg.
+    conn.session_id = session_id;
+
+    let resp = SessionSetupResponse::parse(&msg)?;
+    if resp.security_buffer.is_empty() {
+        return Err(SessionError::NoChallenge);
+    }
+    let challenge = Challenge::parse(&resp.security_buffer)?;
+
+    // Leg 2: send the NTLM AUTHENTICATE (type-3).
+    let auth = ntlm::build_authenticate(&nt, &user, &domain, WORKSTATION, &challenge, &negotiate);
+    let req2 = SessionSetupRequest {
+        security_mode: wire::security_mode::SIGNING_ENABLED as u8,
+        security_buffer: &auth.message,
+    };
+    let header2 = conn.request_header(Command::SessionSetup, 0); // carries session_id now
+    let mut body2 = wire::Writer::new();
+    req2.encode(&mut body2);
+    conn.send(&header2, body2.as_slice()).await?;
+
+    let msg2 = conn.recv().await?;
+    let (status2, _) = wire::peek_status_session(&msg2)?;
+    if status2 != wire::status::SUCCESS {
+        return Err(classify(status2));
+    }
+
+    conn.session_key = auth.exported_session_key;
+    Ok(())
+}
+
+fn classify(status: u32) -> SessionError {
+    match status {
+        wire::status::LOGON_FAILURE => SessionError::LogonFailure,
+        wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+        other => SessionError::UnexpectedStatus(other),
+    }
+}

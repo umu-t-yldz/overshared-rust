@@ -1,0 +1,356 @@
+//! SMB2 protocol operations on an authenticated [`Connection`]: tree connect/disconnect, and
+//! (incrementally) create / query-directory / read / ioctl for the crawl and DCERPC paths.
+
+use crate::session::SessionError;
+use crate::transport::Connection;
+use crate::wire::{self, Command, TreeConnectRequest, TreeConnectResponse};
+
+/// A connected tree (share). Carries the tree id used in subsequent requests.
+#[derive(Debug, Clone)]
+pub struct Tree {
+    pub tree_id: u32,
+    pub share_type: u8,
+    pub maximal_access: u32,
+}
+
+/// TREE_CONNECT to a share. `unc` is the full `\\host\share` path.
+pub async fn tree_connect(conn: &mut Connection, unc: &str) -> Result<Tree, SessionError> {
+    let path = wire::utf16le(unc);
+    let header = conn.request_header(Command::TreeConnect, 0);
+    let mut body = wire::Writer::new();
+    TreeConnectRequest { path_utf16: &path }.encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let h = wire::peek_header(&msg)?;
+    if h.status != wire::status::SUCCESS {
+        return Err(match h.status {
+            wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+            other => SessionError::UnexpectedStatus(other),
+        });
+    }
+    let resp: TreeConnectResponse = TreeConnectResponse::parse(&msg)?;
+    Ok(Tree {
+        tree_id: h.tree_id,
+        share_type: resp.share_type,
+        maximal_access: resp.maximal_access,
+    })
+}
+
+/// TREE_DISCONNECT (best-effort; errors are ignored by the caller during teardown).
+pub async fn tree_disconnect(conn: &mut Connection, tree_id: u32) -> Result<(), SessionError> {
+    let header = conn.request_header(Command::TreeDisconnect, tree_id);
+    let mut body = wire::Writer::new();
+    body.u16(4); // StructureSize
+    body.u16(0); // Reserved
+    conn.send(&header, body.as_slice()).await?;
+    let _ = conn.recv().await?;
+    Ok(())
+}
+
+/// CREATE (open) a named pipe on an IPC$ tree. Returns its FileId.
+pub async fn create_pipe(
+    conn: &mut Connection,
+    tree_id: u32,
+    name: &str,
+) -> Result<wire::FileId, SessionError> {
+    let name_u = wire::utf16le(name);
+    let header = conn.request_header(Command::Create, tree_id);
+    let mut body = wire::Writer::new();
+    wire::CreatePipeRequest {
+        name_utf16: &name_u,
+    }
+    .encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let h = wire::peek_header(&msg)?;
+    if h.status != wire::status::SUCCESS {
+        return Err(match h.status {
+            wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+            other => SessionError::UnexpectedStatus(other),
+        });
+    }
+    Ok(wire::parse_create_file_id(&msg)?)
+}
+
+/// IOCTL `FSCTL_PIPE_TRANSCEIVE`: send `input` to the pipe and return the response bytes.
+pub async fn pipe_transceive(
+    conn: &mut Connection,
+    tree_id: u32,
+    file_id: wire::FileId,
+    input: &[u8],
+) -> Result<Vec<u8>, SessionError> {
+    let header = conn.request_header(Command::Ioctl, tree_id);
+    let mut body = wire::Writer::new();
+    wire::IoctlRequest {
+        ctl_code: wire::FSCTL_PIPE_TRANSCEIVE,
+        file_id,
+        input,
+        max_output: 65_535,
+    }
+    .encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let (status, mut output) = wire::parse_ioctl_output(&msg)?;
+    // The common case — the whole DCERPC response fit in one buffer — returns here unchanged
+    // (this is the live-verified single-shot path).
+    if status == wire::status::SUCCESS {
+        return Ok(output);
+    }
+    if status != wire::STATUS_BUFFER_OVERFLOW {
+        return Err(match status {
+            wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+            other => SessionError::UnexpectedStatus(other),
+        });
+    }
+    // STATUS_BUFFER_OVERFLOW: the response (e.g. a long NetrShareEnum share list) is larger than
+    // one IOCTL output buffer. Drain the remainder of the message by issuing SMB2 READs on the
+    // same pipe handle — each READ returns the next chunk, carrying STATUS_BUFFER_OVERFLOW while
+    // more of the message remains and STATUS_SUCCESS on the final chunk. Without this, the share
+    // list silently truncates on hosts with many shares. (Pipes are not seekable; offset = 0.)
+    const DRAIN_CAP: usize = 8 * 1024 * 1024; // safety ceiling
+    loop {
+        if output.len() > DRAIN_CAP {
+            break;
+        }
+        let header = conn.request_header(Command::Read, tree_id);
+        let mut body = wire::Writer::new();
+        wire::ReadRequest {
+            file_id,
+            offset: 0,
+            length: 65536,
+        }
+        .encode(&mut body);
+        conn.send(&header, body.as_slice()).await?;
+
+        let msg = conn.recv().await?;
+        let h = wire::peek_header(&msg)?;
+        match classify_pipe_drain(h.status) {
+            PipeDrain::AppendAndStop => {
+                output.extend(wire::parse_read_data(&msg)?);
+                break; // final chunk of the message
+            }
+            PipeDrain::Append => {
+                let chunk = wire::parse_read_data(&msg)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                output.extend(chunk);
+            }
+            PipeDrain::Stop => break,
+            PipeDrain::Denied => return Err(SessionError::AccessDenied),
+            PipeDrain::Unexpected(other) => return Err(SessionError::UnexpectedStatus(other)),
+        }
+    }
+    Ok(output)
+}
+
+/// What a follow-up pipe READ status means while draining a `STATUS_BUFFER_OVERFLOW` response.
+#[derive(Debug, PartialEq, Eq)]
+enum PipeDrain {
+    /// More of the message remains after this chunk — append and keep reading.
+    Append,
+    /// This is the final chunk of the message — append and stop.
+    AppendAndStop,
+    /// Nothing more to read — stop (no chunk to append).
+    Stop,
+    Denied,
+    Unexpected(u32),
+}
+
+/// Map a pipe-READ NTSTATUS to the drain action (pure; unit-tested).
+fn classify_pipe_drain(status: u32) -> PipeDrain {
+    match status {
+        wire::status::SUCCESS => PipeDrain::AppendAndStop,
+        wire::STATUS_BUFFER_OVERFLOW => PipeDrain::Append,
+        wire::STATUS_END_OF_FILE => PipeDrain::Stop,
+        wire::status::ACCESS_DENIED => PipeDrain::Denied,
+        other => PipeDrain::Unexpected(other),
+    }
+}
+
+/// General CREATE/open relative to a tree. `name` is relative to the share root (empty = root).
+pub async fn open(
+    conn: &mut Connection,
+    tree_id: u32,
+    name: &str,
+    desired_access: u32,
+    create_options: u32,
+) -> Result<wire::FileId, SessionError> {
+    let name_u = wire::utf16le(name);
+    let header = conn.request_header(Command::Create, tree_id);
+    let mut body = wire::Writer::new();
+    wire::CreateRequest {
+        desired_access,
+        file_attributes: 0,
+        share_access: wire::create::SHARE_RWD,
+        create_disposition: wire::create::DISPOSITION_OPEN,
+        create_options,
+        name_utf16: &name_u,
+    }
+    .encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let h = wire::peek_header(&msg)?;
+    if h.status != wire::status::SUCCESS {
+        return Err(match h.status {
+            wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+            other => SessionError::UnexpectedStatus(other),
+        });
+    }
+    wire::parse_create_file_id(&msg).map_err(Into::into)
+}
+
+/// List a directory handle fully (looping QUERY_DIRECTORY until STATUS_NO_MORE_FILES).
+pub async fn list_directory(
+    conn: &mut Connection,
+    tree_id: u32,
+    dir_fid: wire::FileId,
+) -> Result<Vec<wire::DirEntry>, SessionError> {
+    let pattern = wire::utf16le("*");
+    let mut all = Vec::new();
+    let mut first = true;
+    loop {
+        let header = conn.request_header(Command::QueryDirectory, tree_id);
+        let mut body = wire::Writer::new();
+        wire::QueryDirectoryRequest {
+            info_class: wire::FILE_DIRECTORY_INFORMATION,
+            flags: if first { wire::SMB2_RESTART_SCANS } else { 0 },
+            file_id: dir_fid,
+            pattern_utf16: &pattern,
+            output_len: 65_535,
+        }
+        .encode(&mut body);
+        conn.send(&header, body.as_slice()).await?;
+        first = false;
+
+        let msg = conn.recv().await?;
+        let h = wire::peek_header(&msg)?;
+        if h.status == wire::STATUS_NO_MORE_FILES {
+            break;
+        }
+        if h.status != wire::status::SUCCESS {
+            return Err(match h.status {
+                wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+                other => SessionError::UnexpectedStatus(other),
+            });
+        }
+        let batch = wire::parse_dir_entries(&msg)?;
+        if batch.is_empty() {
+            break;
+        }
+        all.extend(batch);
+        if all.len() > 1_000_000 {
+            break; // safety cap
+        }
+    }
+    Ok(all)
+}
+
+/// Open and read a file (up to `cap` bytes) relative to a tree. Used for secret-file parsing.
+pub async fn read_file(
+    conn: &mut Connection,
+    tree_id: u32,
+    path: &str,
+    cap: usize,
+) -> Result<Vec<u8>, SessionError> {
+    let fid = open(
+        conn,
+        tree_id,
+        path,
+        wire::create::FILE_READ_DATA | wire::create::FILE_READ_ATTRIBUTES,
+        wire::create::FILE_NON_DIRECTORY_FILE,
+    )
+    .await?;
+
+    let mut data = Vec::new();
+    let mut offset = 0u64;
+    // Without SMB2_GLOBAL_CAP_LARGE_MTU negotiated, a single READ is capped at 64 KiB regardless
+    // of the server's MaxReadSize. When large-MTU IS negotiated we may use the full max_read
+    // (bounded to 1 MiB per request to keep buffers modest).
+    let ceiling = if conn.large_mtu { 1 << 20 } else { 65536 };
+    let chunk_max = (conn.max_read as usize).clamp(4096, ceiling);
+    loop {
+        let remaining = cap.saturating_sub(data.len());
+        if remaining == 0 {
+            break;
+        }
+        let want = remaining.min(chunk_max) as u32;
+        let header = conn.request_header(Command::Read, tree_id);
+        let mut body = wire::Writer::new();
+        wire::ReadRequest {
+            file_id: fid,
+            offset,
+            length: want,
+        }
+        .encode(&mut body);
+        conn.send(&header, body.as_slice()).await?;
+
+        let msg = conn.recv().await?;
+        let h = wire::peek_header(&msg)?;
+        if h.status == wire::STATUS_END_OF_FILE {
+            break;
+        }
+        if h.status != wire::status::SUCCESS {
+            let _ = close(conn, tree_id, fid).await;
+            return Err(match h.status {
+                wire::status::ACCESS_DENIED => SessionError::AccessDenied,
+                other => SessionError::UnexpectedStatus(other),
+            });
+        }
+        let chunk = wire::parse_read_data(&msg)?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        data.extend(chunk);
+    }
+    let _ = close(conn, tree_id, fid).await;
+    Ok(data)
+}
+
+/// CLOSE a file/pipe handle (best-effort).
+pub async fn close(
+    conn: &mut Connection,
+    tree_id: u32,
+    file_id: wire::FileId,
+) -> Result<(), SessionError> {
+    let header = conn.request_header(Command::Close, tree_id);
+    let mut body = wire::Writer::new();
+    wire::CloseRequest { file_id }.encode(&mut body);
+    conn.send(&header, body.as_slice()).await?;
+    let _ = conn.recv().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_drain_status_mapping() {
+        assert_eq!(
+            classify_pipe_drain(wire::status::SUCCESS),
+            PipeDrain::AppendAndStop
+        );
+        assert_eq!(
+            classify_pipe_drain(wire::STATUS_BUFFER_OVERFLOW),
+            PipeDrain::Append
+        );
+        assert_eq!(
+            classify_pipe_drain(wire::STATUS_END_OF_FILE),
+            PipeDrain::Stop
+        );
+        assert_eq!(
+            classify_pipe_drain(wire::status::ACCESS_DENIED),
+            PipeDrain::Denied
+        );
+        assert_eq!(
+            classify_pipe_drain(0xC000_0001),
+            PipeDrain::Unexpected(0xC000_0001)
+        );
+    }
+}

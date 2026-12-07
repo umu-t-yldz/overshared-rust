@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+sharemapper-output/
+# Generated showcase output (reproducible via `cargo run --example sample_report`)
+sample-report/
+# Lab environment notes & TEST credentials — must never be committed
+lab/
+*.secrets
+*.creds

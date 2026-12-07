@@ -1,0 +1,225 @@
+//! Async SMB2 transport over Direct-TCP (port 445).
+//!
+//! A [`Connection`] owns a TCP stream, frames SMB2 messages on the way out, de-frames them on
+//! the way in, tracks the message-id counter, and carries the negotiated dialect / session id
+//! forward. It is the layer the authenticated session (SPNEGO/NTLM/Kerberos, next increment)
+//! and the command helpers (tree-connect, create, query-directory, DCERPC) build on.
+
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::wire::{self, Command, Header, NegotiateRequest, NegotiateResponse, Writer};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SmbError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("wire: {0}")]
+    Wire(#[from] wire::WireError),
+    #[error("connect timed out")]
+    ConnectTimeout,
+    #[error("server returned error status 0x{0:08x}")]
+    Status(u32),
+    #[error("protocol: {0}")]
+    Protocol(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, SmbError>;
+
+/// Default per-operation timeout.
+const OP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// An async SMB2 connection to a single host.
+pub struct Connection {
+    stream: TcpStream,
+    message_id: u64,
+    client_guid: [u8; 16],
+    /// Dialect agreed in NEGOTIATE (0 until negotiated).
+    pub dialect: u16,
+    /// Session id assigned during session-setup (0 until authenticated).
+    pub session_id: u64,
+    /// Server's max read size (from NEGOTIATE), used to bound READs.
+    pub max_read: u32,
+    /// True when large-MTU was negotiated (dialect 2.1.0+ and the server advertised the cap),
+    /// so a single READ may exceed 64 KiB up to `max_read`.
+    pub large_mtu: bool,
+    /// NTLM-exported session key (for SMB2 signing); zero until authenticated.
+    pub session_key: [u8; 16],
+    /// When set, every outgoing message is signed (see [`Connection::enable_signing`]). `None`
+    /// (the default) sends unsigned, preserving behaviour against servers that do not require it.
+    pub signer: Option<crate::sign::Signer>,
+}
+
+impl Connection {
+    /// Open a TCP connection to `host:445` with a connect timeout.
+    pub async fn connect(host: &str, connect_timeout: Duration) -> Result<Connection> {
+        let addr = format!("{host}:445");
+        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| SmbError::ConnectTimeout)??;
+        stream.set_nodelay(true).ok();
+        Ok(Connection {
+            stream,
+            message_id: 0,
+            client_guid: gen_client_guid(),
+            dialect: 0,
+            session_id: 0,
+            max_read: 0,
+            large_mtu: false,
+            session_key: [0u8; 16],
+            signer: None,
+        })
+    }
+
+    /// Turn on SMB2/3 message signing for every subsequent send, deriving the signer from the
+    /// negotiated dialect and the authenticated session key. `preauth_hash` is the running
+    /// preauth-integrity hash (SMB 3.1.1 only); pass `&[]` for 3.0.x / 2.x. Call after a
+    /// successful session setup. Idempotent.
+    pub fn enable_signing(&mut self, preauth_hash: &[u8]) {
+        self.signer = Some(crate::sign::Signer::new(
+            &self.session_key,
+            self.dialect,
+            preauth_hash,
+        ));
+    }
+
+    fn next_message_id(&mut self) -> u64 {
+        let id = self.message_id;
+        self.message_id += 1;
+        id
+    }
+
+    /// Build a request header for `command` carrying the current session/tree context.
+    pub fn request_header(&mut self, command: Command, tree_id: u32) -> Header {
+        let mut h = Header::request(command, self.next_message_id());
+        h.session_id = self.session_id;
+        h.tree_id = tree_id;
+        h
+    }
+
+    /// Send a full SMB2 message (header already built, body encoded) as one Direct-TCP frame.
+    pub async fn send(&mut self, header: &Header, body: &[u8]) -> Result<()> {
+        let mut w = Writer::new();
+        header.encode(&mut w);
+        w.bytes(body);
+        let mut msg = w.into_vec();
+        // Sign in place when signing is enabled (sets SMB2_FLAGS_SIGNED + the Signature field).
+        if let Some(signer) = &self.signer {
+            signer.sign_in_place(&mut msg);
+        }
+
+        let n = msg.len() as u32;
+        let frame_hdr = [0x00u8, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+        tokio::time::timeout(OP_TIMEOUT, async {
+            self.stream.write_all(&frame_hdr).await?;
+            self.stream.write_all(&msg).await?;
+            self.stream.flush().await
+        })
+        .await
+        .map_err(|_| SmbError::Protocol("send timed out"))??;
+        Ok(())
+    }
+
+    /// Receive one framed SMB2 message (header + body).
+    pub async fn recv(&mut self) -> Result<Vec<u8>> {
+        tokio::time::timeout(OP_TIMEOUT, async {
+            let mut fh = [0u8; 4];
+            self.stream.read_exact(&mut fh).await?;
+            let len = ((fh[1] as usize) << 16) | ((fh[2] as usize) << 8) | fh[3] as usize;
+            if len > wire::MAX_FRAME {
+                return Err(SmbError::Wire(wire::WireError::FrameTooLarge(len)));
+            }
+            let mut body = vec![0u8; len];
+            self.stream.read_exact(&mut body).await?;
+            Ok::<Vec<u8>, SmbError>(body)
+        })
+        .await
+        .map_err(|_| SmbError::Protocol("recv timed out"))?
+    }
+
+    /// Perform the SMB2 NEGOTIATE exchange and record the agreed dialect / limits.
+    pub async fn negotiate(&mut self) -> Result<NegotiateResponse> {
+        let header = self.request_header(Command::Negotiate, 0);
+        let mut body = Writer::new();
+        NegotiateRequest::new(self.client_guid).encode(&mut body);
+        self.send(&header, body.as_slice()).await?;
+
+        let msg = self.recv().await?;
+        let resp = NegotiateResponse::parse(&msg)?;
+        self.dialect = resp.dialect;
+        self.max_read = resp.max_read;
+        self.large_mtu = resp.dialect >= wire::dialect::SMB_2_1_0
+            && (resp.capabilities & wire::cap::LARGE_MTU) != 0;
+        Ok(resp)
+    }
+}
+
+/// Generate a client GUID. A weak, non-cryptographic source is fine here: the GUID only needs
+/// to be unique-ish per connection, not secret.
+fn gen_client_guid() -> [u8; 16] {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut g = [0u8; 16];
+    g.copy_from_slice(&nanos.to_le_bytes()); // u128 -> exactly 16 bytes
+                                             // Mix in the thread id for extra variance across concurrent connections.
+    let tid = format!("{:?}", std::thread::current().id());
+    for (i, b) in tid.bytes().enumerate().take(8) {
+        g[i] ^= b;
+    }
+    g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::dialect;
+
+    /// Live check against this host's own SMB server (127.0.0.1:445). If nothing is listening,
+    /// the test skips rather than fails, so it's harmless off a Windows/SMB box.
+    #[tokio::test]
+    async fn live_negotiate_localhost() {
+        let conn = Connection::connect("127.0.0.1", Duration::from_millis(1500)).await;
+        let mut conn = match conn {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("no SMB on 127.0.0.1:445 — skipping live negotiate test");
+                return;
+            }
+        };
+        let resp = conn.negotiate().await.expect("negotiate failed");
+        eprintln!(
+            "negotiated dialect 0x{:04x}, max_read {}",
+            resp.dialect, resp.max_read
+        );
+        // A real Windows/Samba server must pick one of the dialects we offered.
+        assert!(
+            [
+                dialect::SMB_2_0_2,
+                dialect::SMB_2_1_0,
+                dialect::SMB_3_0_0,
+                dialect::SMB_3_0_2,
+            ]
+            .contains(&resp.dialect),
+            "unexpected dialect 0x{:04x}",
+            resp.dialect
+        );
+        assert!(resp.max_read > 0, "server reported zero max_read");
+        // Any modern Windows/Samba negotiates 2.1.0+ and grants large-MTU, so reads may exceed
+        // 64 KiB. (2.0.2-only servers legitimately leave this false.)
+        if resp.dialect >= dialect::SMB_2_1_0 {
+            assert!(
+                conn.large_mtu,
+                "expected large-MTU on dialect 0x{:04x}",
+                resp.dialect
+            );
+            assert!(
+                resp.max_read >= 65536,
+                "large-MTU server should allow >= 64 KiB reads"
+            );
+        }
+    }
+}

@@ -1,0 +1,457 @@
+//! ShareMapper CLI entry point.
+
+use anyhow::Context;
+use clap::Parser;
+use log::{info, warn};
+use rayon::prelude::*;
+use std::time::Duration;
+
+use sharemapper::analysis::{self, AnalysisConfig};
+use sharemapper::cli::Cli;
+use sharemapper::crawl;
+use sharemapper::discovery;
+use sharemapper::dpapi_resolve;
+use sharemapper::model::{Computer, RiskLevel, ScanResults, Share};
+use sharemapper::ratelimit::RateLimiter;
+use sharemapper::report;
+use sharemapper::resume;
+use sharemapper::smb::{self, SmbCredentials};
+
+fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_default_env()
+        .filter_level(log::LevelFilter::Info)
+        .format_timestamp(None)
+        .init();
+
+    let cli = Cli::parse();
+    let started = now();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cli.threads.max(1))
+        .build()
+        .context("building thread pool")?;
+
+    // Stages 1â€“3b: gather computers, shares, and crawled files â€” offline from a local path, or
+    // over SMB (discovery â†’ reachability â†’ enumerate â†’ crawl).
+    let (computers, shares, files) = match cli.local_path.clone() {
+        Some(lp) => gather_local(&cli, &pool, &lp),
+        None => gather_smb(&cli, &pool)?,
+    };
+
+    // 3c. Scan crawled files for secrets/credentials.
+    let mut secrets = if cli.no_secrets || files.is_empty() {
+        Vec::new()
+    } else {
+        let secrets = pool.install(|| {
+            sharemapper::secrets::scan_files(&files, sharemapper::secrets::DEFAULT_MAX_SECRET_FILE)
+        });
+        let n_plain = secrets.iter().filter(|s| s.decrypted).count();
+        info!(
+            "recovered {} secret(s) ({} plaintext) from crawled files",
+            secrets.len(),
+            n_plain
+        );
+        secrets
+    };
+
+    // 3d. DPAPI auto-resolution: harvest crawled master-key files + a supplied credential to
+    // decrypt DPAPI-encrypted findings (RDP / PSCredential blobs) in place. No-op without a
+    // credential or a crawled master-key file.
+    if !cli.no_secrets && !secrets.is_empty() {
+        let cred = dpapi_resolve::DpapiCred {
+            sid_override: cli.dpapi_sid.clone(),
+            password: load_password(&cli)?,
+            nt_hash: nt_hash_bytes(&cli),
+        };
+        if cred.has_secret() {
+            let stats = dpapi_resolve::resolve(&files, &mut secrets, &cred);
+            if stats.harvested > 0 || stats.decrypted > 0 {
+                info!(
+                    "DPAPI: harvested {} master-key file(s), unsealed {}, decrypted {} finding(s)",
+                    stats.harvested, stats.unsealed, stats.decrypted
+                );
+            }
+        }
+    }
+
+    // 4. Analyze.
+    let mut acfg = AnalysisConfig::default();
+    if let Some(extra) = cli.extra_trustees.as_deref() {
+        acfg.extra_trustees = extra
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let mut findings = analysis::analyze(&shares, &acfg);
+    let exposure = analysis::analyze_secret_exposure(&shares, &secrets, &acfg);
+    if !exposure.is_empty() {
+        info!(
+            "{} credential-exposure finding(s) (secret in broadly-readable share)",
+            exposure.len()
+        );
+    }
+    findings.extend(exposure);
+    let tamper = analysis::analyze_writable_exposure(&shares, &files, &acfg);
+    if !tamper.is_empty() {
+        info!(
+            "{} writable-exposure finding(s) (executable/script in a broadly-writable share)",
+            tamper.len()
+        );
+    }
+    findings.extend(tamper);
+    let data_exp = analysis::analyze_data_exposure(&shares, &files, &acfg);
+    if !data_exp.is_empty() {
+        info!(
+            "{} high-value data-exposure finding(s) (bulk-sensitive share readable by a broad trustee)",
+            data_exp.len()
+        );
+    }
+    findings.extend(data_exp);
+    info!("{} finding(s)", findings.len());
+
+    // 5. Report.
+    let results = ScanResults {
+        domain: cli.domain.clone(),
+        computers,
+        shares,
+        files,
+        findings,
+        secrets,
+        started,
+        finished: now(),
+    };
+    report::write_all(&cli.output, &results).context("writing report")?;
+
+    // Optional legacy-compatible export.
+    match cli.compat.as_deref() {
+        None => {}
+        Some("phs") => {
+            report::compat::write_phs(&cli.output, &results).context("writing PHS-compat CSVs")?;
+            info!("wrote legacy PHS-compatible CSVs");
+        }
+        Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
+    }
+
+    print_risk_summary(&results);
+    println!(
+        "Done. {} finding(s), {} secret(s). Output written to {}",
+        results.findings.len(),
+        results.secrets.len(),
+        cli.output.display()
+    );
+
+    // CI gate: exit non-zero when findings meet the requested severity threshold.
+    if cli.fail_on.is_triggered(&results.findings) {
+        warn!(
+            "--fail-on {:?}: matching finding(s) present; exiting with status 2",
+            cli.fail_on
+        );
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// Print a one-glance risk summary to the terminal so an operator does not have to open the
+/// report to triage: severity breakdown, secrets, interesting files, and the most-exposed trustee.
+fn print_risk_summary(r: &ScanResults) {
+    let (mut high, mut write, mut read) = (0usize, 0usize, 0usize);
+    for f in &r.findings {
+        match f.risk {
+            RiskLevel::HighRisk => high += 1,
+            RiskLevel::ExcessiveWrite => write += 1,
+            RiskLevel::ExcessiveRead => read += 1,
+        }
+    }
+    let plaintext = r.secrets.iter().filter(|s| s.decrypted).count();
+    let interesting = r.files.iter().filter(|f| f.interesting).count();
+
+    // Most-exposed named trustee (by number of findings), ignoring the synthetic "(any)".
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for f in &r.findings {
+        if f.identity != "(any)" {
+            *counts.entry(f.identity.as_str()).or_default() += 1;
+        }
+    }
+    let top = counts.into_iter().max_by_key(|(_, n)| *n);
+
+    println!(
+        "Risk: {high} high-risk, {write} excessive-write, {read} excessive-read | \
+         {} secret(s) ({plaintext} plaintext) | {interesting} interesting file(s)",
+        r.secrets.len(),
+    );
+    if let Some((ident, n)) = top {
+        println!("Most-exposed trustee: '{ident}' ({n} share finding(s))");
+    }
+}
+
+/// Build the interesting-file matcher, folding in any operator-supplied `--interesting-ext` /
+/// `--interesting-name` patterns (comma-separated).
+fn build_matcher(cli: &Cli) -> crawl::InterestingMatcher {
+    let split = |o: &Option<String>| -> Vec<String> {
+        o.as_deref()
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let ext = split(&cli.interesting_ext);
+    let name = split(&cli.interesting_name);
+    if ext.is_empty() && name.is_empty() {
+        crawl::InterestingMatcher::default()
+    } else {
+        crawl::InterestingMatcher::with_custom(&ext, &name)
+    }
+}
+
+/// Offline gather: crawl a local directory as a single pseudo-share (no network).
+fn gather_local(
+    cli: &Cli,
+    pool: &rayon::ThreadPool,
+    lp: &std::path::Path,
+) -> (
+    Vec<Computer>,
+    Vec<Share>,
+    Vec<sharemapper::model::FileEntry>,
+) {
+    let share_name = lp
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "LOCAL".to_string());
+    let mut computer = Computer::new("localhost");
+    computer.reachable_445 = true;
+    let share = Share {
+        computer: "localhost".to_string(),
+        name: share_name.clone(),
+        path: Some(lp.to_string_lossy().to_string()),
+        remark: Some("local path (offline scan)".to_string()),
+        acls: Vec::new(),
+    };
+    let files = if cli.no_crawl {
+        Vec::new()
+    } else {
+        let ccfg = crawl::CrawlConfig {
+            max_depth: cli.max_depth,
+            max_files_per_share: cli.max_files,
+            ..Default::default()
+        };
+        let matcher = build_matcher(cli);
+        pool.install(|| crawl::crawl_local(lp, "localhost", &share_name, &ccfg, &matcher))
+    };
+    info!(
+        "local scan of {}: {} file(s)/folder(s)",
+        lp.display(),
+        files.len()
+    );
+    (vec![computer], vec![share], files)
+}
+
+/// SMB gather: AD/host discovery â†’ TCP/445 reachability â†’ share+ACL enumeration â†’ crawl.
+/// Resolve the password from `--password` or the first line of `--password-file`.
+fn load_password(cli: &Cli) -> anyhow::Result<Option<String>> {
+    match (cli.password.clone(), cli.password_file.as_deref()) {
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(path)) => Ok(Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading password file {}", path.display()))?
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Parse the 16-byte NT/MD4 hash from `--nt-hash` (`LM:NT` or a bare 32-hex NT hash) for DPAPI
+/// pass-the-hash key derivation. Returns `None` for anything that is not a 16-byte hex value.
+fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
+    let raw = cli.nt_hash.as_deref()?;
+    let nt = raw.rsplit(':').next().unwrap_or(raw).trim();
+    if nt.len() != 32 {
+        return None;
+    }
+    (0..nt.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(nt.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn gather_smb(
+    cli: &Cli,
+    pool: &rayon::ThreadPool,
+) -> anyhow::Result<(
+    Vec<Computer>,
+    Vec<Share>,
+    Vec<sharemapper::model::FileEntry>,
+)> {
+    // 1. Build the target computer list.
+    let mut computers: Vec<Computer> = if cli.target.is_some() || cli.host_file.is_some() {
+        discovery::targets_from_list(cli.target.as_deref(), cli.host_file.as_deref())
+            .context("reading target list")?
+    } else if let Some(dc) = cli.dc.as_deref() {
+        discovery::ldap::discover_computers(
+            dc,
+            cli.domain.as_deref(),
+            cli.base_dn.as_deref(),
+            cli.username.as_deref(),
+            cli.password.as_deref(),
+        )
+        .context("AD computer discovery")?
+    } else {
+        anyhow::bail!("provide --target / --host-file, --local-path, or --dc with --domain");
+    };
+    info!("discovered {} computer(s)", computers.len());
+
+    // 2. Filter to hosts reachable on TCP/445.
+    let timeout = Duration::from_millis(cli.timeout_ms);
+    if cli.no_port_filter {
+        for c in &mut computers {
+            c.reachable_445 = true;
+        }
+    } else {
+        computers = discovery::filter_reachable(pool, computers, timeout);
+    }
+    let reachable: Vec<Computer> = computers
+        .iter()
+        .filter(|c| c.reachable_445)
+        .cloned()
+        .collect();
+    info!("{} host(s) reachable on 445", reachable.len());
+
+    // 3. Enumerate shares + ACLs.
+    let password = load_password(cli)?;
+    let creds = SmbCredentials {
+        domain: cli.domain.clone(),
+        username: cli.username.clone(),
+        password,
+        nt_hash: cli.nt_hash.clone(),
+        force_pure: cli.pure,
+    };
+    // Decide, from the same routing as the enumerator, whether to crawl over the pure-Rust SMB
+    // session (explicit creds / --pure) or fall back to the OS UNC layer (caller-context backends).
+    let pure_crawl_cred = smb::pure_crawl_credential(&creds).context("selecting crawl identity")?;
+    let enumerator = smb::make_enumerator(creds).context("selecting SMB backend")?;
+    info!("SMB backend: {}", enumerator.backend_name());
+
+    // Optional connection-rate throttle shared across all workers (0 = unlimited).
+    let limiter = RateLimiter::per_second(cli.rate_limit);
+    if cli.rate_limit > 0.0 {
+        info!(
+            "rate limit: {:.3} new SMB connection(s)/sec",
+            cli.rate_limit
+        );
+    }
+
+    // Optional enumeration checkpoint: skip hosts already enumerated in a previous run and append
+    // each host's shares as it completes, so an interrupted scan can resume cheaply.
+    let checkpoint = match cli.resume.as_deref() {
+        Some(path) => resume::Checkpoint::open(path)
+            .with_context(|| format!("opening resume checkpoint {}", path.display()))?,
+        None => resume::Checkpoint::disabled(),
+    };
+    if checkpoint.cached_count() > 0 {
+        info!(
+            "resume: {} host(s) already enumerated, skipping",
+            checkpoint.cached_count()
+        );
+    }
+
+    let shares: Vec<Share> = pool.install(|| {
+        reachable
+            .par_iter()
+            .flat_map(|c| {
+                // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
+                if let Some(cached) = checkpoint.cached_shares(&c.name) {
+                    return cached;
+                }
+                limiter.acquire();
+                match enumerator.enumerate(&c.name) {
+                    Ok(s) => {
+                        checkpoint.record(&c.name, &s);
+                        s
+                    }
+                    // A failed host is intentionally not recorded, so a resume retries it.
+                    Err(e) => {
+                        warn!("{}: {}", c.name, e);
+                        Vec::new()
+                    }
+                }
+            })
+            .collect()
+    });
+    info!("enumerated {} share(s)", shares.len());
+
+    // 3b. Crawl readable shares for files / interesting files.
+    let files = if cli.no_crawl {
+        Vec::new()
+    } else {
+        let mut ccfg = crawl::CrawlConfig {
+            max_depth: cli.max_depth,
+            max_files_per_share: cli.max_files,
+            ..Default::default()
+        };
+        if cli.crawl_admin {
+            ccfg = ccfg.with_admin_shares();
+        }
+        let matcher = build_matcher(cli);
+
+        let files: Vec<_> = match &pure_crawl_cred {
+            // Pure-Rust / pass-the-hash: walk and read each host's shares over the authenticated
+            // SMB session (as the remote identity), reading secret-candidate files in-session.
+            Some(cred) => {
+                use std::collections::BTreeMap;
+                let mut by_host: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                for s in &shares {
+                    by_host
+                        .entry(s.computer.as_str())
+                        .or_default()
+                        .push(s.name.clone());
+                }
+                let groups: Vec<(String, Vec<String>)> = by_host
+                    .into_iter()
+                    .map(|(h, n)| (h.to_string(), n))
+                    .collect();
+                pool.install(|| {
+                    groups
+                        .par_iter()
+                        .flat_map(|(host, names)| {
+                            limiter.acquire();
+                            match smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    warn!("{host}: crawl: {e}");
+                                    Vec::new()
+                                }
+                            }
+                        })
+                        .collect()
+                })
+            }
+            // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer.
+            None => pool.install(|| {
+                shares
+                    .par_iter()
+                    .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
+                    .collect()
+            }),
+        };
+        let n_interesting = files.iter().filter(|f| f.interesting).count();
+        info!(
+            "crawled {} file(s)/folder(s), {} interesting",
+            files.len(),
+            n_interesting
+        );
+        files
+    };
+
+    Ok((computers, shares, files))
+}

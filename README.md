@@ -1,0 +1,213 @@
+# ShareMapper (Rust)
+
+A cross-platform Rust rewrite of ShareMapper: discover Active Directory computers, enumerate
+SMB shares and their ACLs, crawl readable shares, recover credentials from the files found,
+flag excessive-privilege / high-risk exposures, and produce a self-contained interactive report.
+
+> **Status: broad working core.** Discovery, SMB share + ACL enumeration (two backends),
+> recursive crawling, a 46-parser secret-extraction engine with known-key crypto and offline
+> DPAPI decryption, post-scan insights, an interactive HTML dashboard, modern CSV + JSON output,
+> and a legacy PowerHuntShares-compatible export are all implemented and verified against a live
+> Windows server. See the roadmap for what remains.
+
+## Pipeline
+
+```
+discover (AD LDAP / host list / --local-path)
+  -> filter TCP/445 -> enumerate shares + ACLs -> crawl readable shares
+  -> extract secrets -> analyze (excessive/high-risk) -> insights
+  -> CSV + results.json + interactive HTML  (+ optional --compat phs legacy CSVs)
+```
+
+## SMB backends
+
+Share enumeration sits behind a `ShareEnumerator` trait; `smb::make_enumerator` picks a backend
+from the credentials given:
+
+| Selected when | Backend | Notes |
+|---|---|---|
+| explicit creds (`-p`/`--nt-hash`) or `--pure` | `pure-rust` | In-house async SMB2/3 (MS-SMB2): NEGOTIATE (large-MTU) → NTLMv2 / **pass-the-hash** session-setup → TREE_CONNECT → DCERPC `srvsvc` `NetrShareEnum` + level-502 share DACLs → CREATE/QUERY_DIRECTORY/READ. Optional **SMB2/3 message signing** (HMAC-SHA256 / AES-CMAC, `enable_signing()`). No C deps. **Verified vs real Windows.** |
+| Windows, caller's context | `windows-native` | `NetShareEnum` (502) + DACL/SID resolution using the current security context. **Verified.** |
+| `--features smb` (Linux) | `libsmbclient` | via `pavao`; names today, ACLs a follow-up |
+
+## Secret extraction
+
+Crawled files are run through `sm-secrets` (a `SecretParser` + `Registry` framework). **49 parsers**:
+GPP `cpassword`, `web.config`, unattend/sysprep, `.netrc`, RDP, PowerShell history, KeePass, SNMP,
+SSH private keys, PuTTY `.ppk`, git-credentials, `.npmrc`, `.pypirc`, AWS/s3cmd credentials, `.env`,
+kubeconfig, Docker config, Azure tokens, `my.cnf`, `.pgpass`, `wp-config.php`, Tomcat users,
+Jenkins credentials, FileZilla, WinSCP, VNC, `.htpasswd`, Maven `settings.xml`, `.properties`,
+Terraform `.tfvars`, `redis.conf`, Sublime `sftp-config.json`, Ansible (vault + inventory vars),
+Tomcat `context.xml`/`server.xml`, Cisco IOS configs (**Type 7 decode**), .NET Core
+`appsettings.json`, `NuGet.config` (ClearText vs DPAPI), `docker-compose.yml` env,
+Unix `/etc/shadow` hashes, gcloud ADC / GCP service-account keys, OpenVPN `.ovpn`
+(inline auth-user-pass), Java JDBC (`persistence.xml` / `hibernate`), Terraform state
+(`.tfstate`), PowerShell `Export-Clixml` PSCredential (`.clixml`), Chrome/Edge `Local State`
+(`os_crypt.encrypted_key` — the DPAPI-sealed browser master key), HashiCorp `.vault-token`,
+`rclone.conf` (reversible "obscure" passwords + S3 / OAuth credentials), `.boto` (GCS/AWS keys),
+and `wpa_supplicant.conf` (Wi-Fi PSK).
+
+Known-key / reversible crypto is decoded in place (verified against published or per-spec vectors):
+
+| Scheme | Result |
+|---|---|
+| GPP `cpassword` (AES-256-CBC, MS14-025 key) | plaintext |
+| Cisco Type 7 | plaintext |
+| WinSCP obfuscation | plaintext |
+| VNC fixed-key DES | plaintext (≤8 chars) |
+| rclone `obscure` (AES-256-CTR, hardcoded key) | plaintext |
+| Docker `auth` / FileZilla / base64 blobs | decoded to plaintext |
+
+Each finding is marked `decrypted` (plaintext) or not (one-way hash / still-encrypted), both in
+`secrets.csv` and in the report.
+
+### Offline DPAPI decryption
+
+`sm-secrets::dpapi` implements the full Windows DPAPI chain so the many DPAPI-protected blobs the
+parsers flag (saved RDP/credential-manager passwords, NuGet, PowerShell `SecureString`s, browser
+creds, …) can be turned into plaintext offline:
+
+1. derive the user key from the account password **or NT hash** (pass-the-hash) + SID,
+2. decrypt the user's master-key file (`%APPDATA%\Microsoft\Protect\<SID>\<GUID>`) to its 64-byte
+   master key,
+3. decrypt the protected blob with that master key (AES-256/3DES, SHA-512/SHA-1, optional entropy),
+   verifying the DPAPI integrity signature.
+
+The algorithm is validated in-tree against the public cross-implementation test vectors (a real
+Windows master-key file and two protected blobs). A CLI example drives all of it:
+
+```sh
+# decrypt a master-key file, then a protected blob, from a password
+cargo run -p sm-secrets --example dpapi -- \
+  --masterkey <mkfile> --sid S-1-5-21-... --password 'Passw0rd!' --blob <blob> [--entropy <str>]
+
+# pass-the-hash, or decrypt a blob directly from an already-recovered 64-byte master key
+cargo run -p sm-secrets --example dpapi -- --masterkey <mkfile> --sid S-1-5-21-... --nthash <hex> --blob <blob>
+cargo run -p sm-secrets --example dpapi -- --blob <blob> --key <128-hex>
+```
+
+## Build
+
+Core builds everywhere with no C/system dependencies (the pure-Rust SMB stack is included):
+
+```sh
+cargo build --release
+```
+
+The optional `libsmbclient` backend (Linux) is behind a feature:
+
+```sh
+sudo apt install libsmbclient-dev     # Debian/Ubuntu/Kali
+cargo build --release --features smb
+```
+
+### Building on Windows (this dev box)
+
+Core builds on Windows with the GNU toolchain (no Visual Studio Build Tools required):
+
+* Rust via `rustup`, default host `x86_64-pc-windows-gnu`.
+* A UCRT MinGW (WinLibs) at `C:\Users\Administrator\opt\mingw64` — its `bin\` on `PATH`.
+* `.cargo/config.toml` forces `-C link-self-contained=yes` for `windows-gnu` (bundled MinGW
+  CRT/import-libs; avoids a UCRT ABI mismatch). Target-scoped; does not affect Linux.
+
+```powershell
+.\build.ps1          # debug build (sets PATH + RUSTFLAGS)
+.\build.ps1 test     # unit tests
+.\build.ps1 release  # optimized build
+```
+
+The `smb` feature (libsmbclient) is not buildable on Windows — build it on Linux.
+
+## Usage
+
+```sh
+# AD discovery over LDAP/389, current context
+sharemapper --dc 10.0.0.1 --domain demo.local -o out/
+
+# Remote auth with the pure-Rust backend: password or pass-the-hash
+sharemapper --target fileserver01 -u 'DEMO\svc' -p 'Passw0rd!' -o out/
+sharemapper --target fileserver01 -u 'DEMO\svc' --nt-hash <NTHASH> -o out/
+
+# Explicit target / host list (skips AD discovery)
+sharemapper --target fs01 -o out/
+sharemapper --host-file hosts.txt -o out/
+
+# Offline: triage a mounted/copied share with the full pipeline, no network
+sharemapper --local-path /mnt/evidence/share -o out/
+
+# Also emit legacy PowerHuntShares-compatible CSVs alongside the modern output
+sharemapper --target fs01 -u user -p pass --compat phs -o out/
+```
+
+### Flags
+
+Discovery: `--dc`, `--domain`, `--base-dn`, `--target`, `--host-file`, `--local-path`.
+Auth: `-u/--username`, `-p/--password`, `--password-file`, `--nt-hash`, `--pure`,
+`--dpapi-sid` (account SID for auto-decrypting DPAPI secrets when a master-key file is crawled).
+Crawl: `--no-crawl`, `--max-depth`, `--max-files`, `--no-secrets`, `--crawl-admin`,
+`--interesting-ext`, `--interesting-name`.
+Analysis/output: `--extra-trustees`, `--no-port-filter`, `--threads`, `--timeout-ms`,
+`--rate-limit <conn/sec>` (throttle new SMB connections; 0 = unlimited),
+`--resume <file>` (checkpoint enumerated hosts to an NDJSON file; a re-run skips hosts already
+enumerated — resumes an interrupted large scan without re-authenticating to every host),
+`--compat phs`, `--fail-on <none|read|write|high>` (exit 2 for CI gating), `-o/--output`.
+See `sharemapper --help`.
+
+### Outputs (in `--output`)
+
+`computers.csv`, `share-acls.csv`, `share-files.csv`, `interesting-files.csv`, `findings.csv`,
+`secrets.csv`, `insights-summary.csv`, `insights-rollups.csv`, `results.json` (full structured
+dump), and `ShareMapperReport.html` (interactive dashboard: summary cards, insight bar-rollups, a
+**ShareGraph** force-directed `computer → share → trustee` relationship graph (dep-free SVG), an
+exposure-by-trustee view, a **prioritised remediation-guidance** section, and searchable/sortable
+Findings / Shares&ACLs / Interesting-Files / Secrets / Computers tabs). Generate a sample dashboard
+from synthetic data with
+`cargo run -p sharemapper --example sample_report`. With
+`--compat phs`: `<domain>-Shares-Inventory-All-ACL.csv`, `-Shares-Extracted-Secrets.csv`,
+`-Shares-Interesting-Files.csv`, and the `-Shares-Inventory-Excessive-Privileges[-Read|-Write|-HighRisk].csv` set.
+
+## Analysis rules
+
+* **Excessive** = an `Allow` ACE for a broad trustee — by name (Everyone, Authenticated Users,
+  BUILTIN\Users, Domain Users, Domain Computers, plus `--extra-trustees`) **or by well-known
+  SID** (`S-1-1-0`, `S-1-5-11`, `S-1-5-7`, `S-1-5-32-545`, domain RID 513/514/515).
+* **Excluded** from excessive analysis: `print$`, `prnproc$`, `printer`, `netlogon`, `sysvol`.
+* **High risk** share names: `wwwroot`, `inetpub`, `c$`, `admin$`.
+* Write/modify implied by permissions containing full / change / write / modify.
+* **Credential exposure** (high risk): a recovered secret sitting in a share a broad trustee can read.
+* **Writable exposure** (high risk): a share a broad trustee can *write* that contains an
+  executable or script (`.exe`/`.dll`/`.ps1`/`.bat`/`.msi`/`.jar`/…) — a binary-planting /
+  share-poisoning privesc (one finding per share, naming the file).
+
+## Workspace layout
+
+| Crate / module | Responsibility |
+|---|---|
+| `sharemapper` (root) | CLI, pipeline, model, analysis, crawl, insights, fingerprint, report (CSV/HTML/JSON/compat) |
+| `crates/sm-auth` | Credential model (password / NT-hash / Kerberos), zeroizing secrets, lockout guard |
+| `crates/sm-smb` | Pure-Rust SMB2/3 client: wire, transport, NTLM, session, **signing** (`sign`), DCERPC, srvsvc, SD/ACL parsing, ops, `client::{enumerate_host, crawl_host}` |
+| `crates/sm-secrets` | Secret-parser framework, 49 parsers, known-key crypto, offline DPAPI (`dpapi`) |
+
+## Roadmap to parity (and beyond)
+
+- [x] Pure-Rust SMB2/3 backend: auth (password + pass-the-hash), share enum, DACLs, dir listing, READ, large-MTU
+- [x] Windows-native backend (oracle / fast path)
+- [x] Recursive crawl + interesting-file detection; **offline `--local-path`**
+- [x] Secret engine (47 parsers) + GPP/Cisco/WinSCP/VNC/rclone/base64 decode
+- [x] Insights (13 rollups incl. heuristic share fingerprints [role: web/db/backup/source/…] + data-exposure [files+bytes on flagged shares] + host-exposure peer-comparison [worst hosts] + replicated-exposed-shares across hosts + folder-groups [cluster shares by identical file-listing fingerprint] + file-age histograms [modified/created]) + interactive dashboard (exposure-by-trustee + data-exposed card + 5 tabs); CSV + `results.json`; `--compat phs` legacy export — **Phase-4 analytics complete**
+- [x] Exposure cross-reference findings: credential-exposure, writable-executable (binary-planting), and high-value-data (broad-readable backup/db/source/mail/VM share) — all HighRisk
+- [x] Heuristic asset fingerprinting (`fingerprint::classify_share` — share role from name + file listing; 9 roles, explainable point score)
+- [x] Multi-fragment DCERPC reassembly (large share lists)
+- [x] Wire `client::crawl_host` into the binary's `--pure` path — crawl/read over the SMB session as the remote identity; in-session bytes feed the secret engine with no OS `fs::read` (pass-the-hash secret recovery). Routing/mapping/content unit-tested + `--pure` routing smoke-verified; live remote crawl e2e still needs test creds
+- [x] >64 KiB DCERPC pipe-READ continuation (drain `STATUS_BUFFER_OVERFLOW` so large share lists aren't truncated)
+- [x] SMB2/3 message signing (HMAC-SHA256 / AES-CMAC + SP800-108 key KDF; AES-CMAC verified vs RFC 4493; opt-in `enable_signing()`)
+- [x] Offline DPAPI decryption (master-key files + protected blobs, password / pass-the-hash; cross-impl verified) + `Resolver` that harvests master-key files and auto-unseals blobs by GUID (`dpapi --protect-dir`, live-verified)
+- [x] ShareGraph force-directed relationship graph (deterministic layout, dep-free static SVG)
+- [x] Prioritised remediation-guidance section (recommended action per risk category, severity-ordered)
+- [x] Connection-rate throttle (`--rate-limit`, dep-free token bucket) + enumeration-phase resume checkpoint (`--resume`, NDJSON; skips already-enumerated hosts on a re-run, live-verified)
+- [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped); live-path migration + crawl-phase resume (checkpoint extracted secrets per host) still pending
+- [ ] SPNEGO/Kerberos; enable signing in the live path (session-setup auto-negotiation + 3.1.1 preauth)
+- [x] DPAPI auto-wiring *into the scan* (`--dpapi-sid`): harvest master-key files during crawl, parse SID from their `Protect\<SID>` path, post-process encrypted RDP/PSCredential (hex) + NuGet (base64) findings through the `Resolver` → plaintext inline (runs automatically when a credential is supplied; live-smoke-verified)
+- [ ] DPAPI domain backup key (MS-BKRP) for master keys no user credential can unseal; libsmbclient ACLs
+- [ ] CI matrix + release binaries (Windows-gnu + Linux)
+```

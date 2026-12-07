@@ -1,0 +1,134 @@
+//! Command-line interface.
+
+use crate::analysis::FailOn;
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sharemapper",
+    version,
+    about = "Cross-platform SMB share discovery and risk analysis",
+    long_about = None
+)]
+pub struct Cli {
+    /// Domain controller host/IP for LDAP-based computer discovery.
+    #[arg(long)]
+    pub dc: Option<String>,
+
+    /// AD domain (e.g. demo.local); used to derive the LDAP search base.
+    #[arg(long)]
+    pub domain: Option<String>,
+
+    /// Explicit LDAP base DN (overrides --domain derivation).
+    #[arg(long)]
+    pub base_dn: Option<String>,
+
+    /// Username for LDAP/SMB authentication.
+    #[arg(long, short = 'u')]
+    pub username: Option<String>,
+
+    /// Password for LDAP/SMB authentication.
+    #[arg(long, short = 'p')]
+    pub password: Option<String>,
+
+    /// Read the SMB password from a file (first line); keeps it off the process args.
+    #[arg(long)]
+    pub password_file: Option<PathBuf>,
+
+    /// NT hash (or `LM:NT`) for pass-the-hash SMB auth (routes to the pure-Rust backend).
+    #[arg(long)]
+    pub nt_hash: Option<String>,
+
+    /// Force the pure-Rust SMB backend (cross-platform; required for pass-the-hash / remote auth).
+    #[arg(long, default_value_t = false)]
+    pub pure: bool,
+
+    /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
+    /// SMB. Runs the full secrets + insights + report pipeline with no network.
+    #[arg(long)]
+    pub local_path: Option<PathBuf>,
+
+    /// Single target host (skips AD discovery).
+    #[arg(long)]
+    pub target: Option<String>,
+
+    /// File of target hosts, one per line (skips AD discovery).
+    #[arg(long)]
+    pub host_file: Option<PathBuf>,
+
+    /// Output directory for CSV files and the HTML report.
+    #[arg(long, short = 'o', default_value = "sharemapper-output")]
+    pub output: PathBuf,
+
+    /// Number of concurrent workers for port/share checks.
+    #[arg(long, default_value_t = 50)]
+    pub threads: usize,
+
+    /// TCP connect timeout in milliseconds for the 445 reachability check.
+    #[arg(long, default_value_t = 3000)]
+    pub timeout_ms: u64,
+
+    /// Additional trustee names to treat as excessive (comma-separated).
+    #[arg(long)]
+    pub extra_trustees: Option<String>,
+
+    /// Skip the TCP/445 reachability filter (enumerate every discovered host).
+    #[arg(long, default_value_t = false)]
+    pub no_port_filter: bool,
+
+    /// Do not crawl readable shares for files / interesting files.
+    #[arg(long, default_value_t = false)]
+    pub no_crawl: bool,
+
+    /// Do not scan crawled files for secrets/credentials.
+    #[arg(long, default_value_t = false)]
+    pub no_secrets: bool,
+
+    /// Also crawl the admin/default shares (C$, ADMIN$) — only useful with admin credentials,
+    /// and walks the whole OS drive, so it is off by default. IPC$ is still never crawled.
+    #[arg(long, default_value_t = false)]
+    pub crawl_admin: bool,
+
+    /// Extra file extensions to treat as interesting (comma-separated, e.g. `dwg,rvt`).
+    #[arg(long)]
+    pub interesting_ext: Option<String>,
+
+    /// Extra file-name substrings to treat as interesting (comma-separated, e.g. `projectx,merger`).
+    #[arg(long)]
+    pub interesting_name: Option<String>,
+
+    /// Also emit legacy PowerHuntShares-compatible CSVs (`phs`) alongside the modern output,
+    /// so existing workflows keep working.
+    #[arg(long, value_name = "MODE")]
+    pub compat: Option<String>,
+
+    /// Maximum directory depth when crawling shares.
+    #[arg(long, default_value_t = 3)]
+    pub max_depth: usize,
+
+    /// Maximum number of files recorded per share while crawling.
+    #[arg(long, default_value_t = 10_000)]
+    pub max_files: usize,
+
+    /// Exit with a non-zero status (2) if findings at or above this severity exist, for CI gating.
+    #[arg(long, value_enum, default_value_t = FailOn::None)]
+    pub fail_on: FailOn,
+
+    /// Throttle new SMB connections to at most this many per second across all workers, to avoid
+    /// tripping detection or account lockout on large scans (0 = unlimited).
+    #[arg(long, default_value_t = 0.0)]
+    pub rate_limit: f64,
+
+    /// Checkpoint enumerated hosts to this file and resume from it: a re-run skips the hosts already
+    /// enumerated (the connect+auth step is the slow, lockout-sensitive part of a large scan). The
+    /// file is newline-delimited JSON, created if absent and appended to as the scan progresses.
+    #[arg(long, value_name = "FILE")]
+    pub resume: Option<PathBuf>,
+
+    /// Account SID to use when auto-decrypting DPAPI secrets, if a harvested master-key file's path
+    /// carries none. DPAPI auto-resolution runs when a password / NT hash is supplied and a DPAPI
+    /// master-key file was crawled (needs `--crawl-admin` or a crawled user profile).
+    #[arg(long, value_name = "SID")]
+    pub dpapi_sid: Option<String>,
+}

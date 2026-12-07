@@ -1,0 +1,593 @@
+//! Built-in secret parsers. Each is pure (bytes → records); add new ones to [`all`].
+//!
+//! The pattern: implement [`SecretParser`], declare `triggers()`, extract in `parse()` using
+//! [`crate::attr_values`] / substring scans and [`crate::crypto`] for known-key decryption.
+//! This first batch covers the highest-signal formats; the remaining ~30 config formats follow
+//! the same shape and can be added incrementally.
+
+use crate::{attr_values, crypto, FileCtx, FoundSecret, SecretParser, Trigger};
+
+mod apps;
+mod cloud;
+mod keys;
+
+/// Every built-in parser.
+pub fn all() -> Vec<Box<dyn SecretParser>> {
+    let mut v: Vec<Box<dyn SecretParser>> = vec![
+        Box::new(GppParser),
+        Box::new(WebConfigParser),
+        Box::new(UnattendParser),
+        Box::new(NetrcParser),
+        Box::new(RdpParser),
+        Box::new(PshHistoryParser),
+        Box::new(KeepassParser),
+        Box::new(SnmpParser),
+        Box::new(ChromeLocalStateParser),
+        Box::new(VaultTokenParser),
+    ];
+    v.extend(keys::parsers());
+    v.extend(cloud::parsers());
+    v.extend(apps::parsers());
+    v
+}
+
+/// Group Policy Preferences XML with reversible `cpassword` (MS14-025).
+struct GppParser;
+
+impl SecretParser for GppParser {
+    fn name(&self) -> &'static str {
+        "gpp-cpassword"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[
+            Trigger::FileName("groups.xml"),
+            Trigger::FileName("services.xml"),
+            Trigger::FileName("scheduledtasks.xml"),
+            Trigger::FileName("datasources.xml"),
+            Trigger::FileName("printers.xml"),
+            Trigger::FileName("drives.xml"),
+        ]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let cpasswords = attr_values(&text, "cpassword");
+        if cpasswords.is_empty() {
+            return Vec::new();
+        }
+        // Pair each cpassword with the first available account attribute (best-effort).
+        let mut users = Vec::new();
+        for a in ["userName", "accountName", "runAs", "username", "newName"] {
+            users.extend(attr_values(&text, a));
+        }
+        let mut out = Vec::new();
+        for (i, cp) in cpasswords.iter().enumerate() {
+            if cp.trim().is_empty() {
+                continue; // empty cpassword = policy sets no password
+            }
+            let user = users.get(i).or_else(|| users.first()).cloned();
+            let mut rec = FoundSecret::new("gpp-cpassword").note(ctx.name.to_string());
+            if let Some(u) = user {
+                rec = rec.user(u);
+            }
+            match crypto::gpp_decrypt(cp) {
+                Some(pw) => rec = rec.secret(pw),
+                None => rec = rec.secret(cp.clone()).encrypted(),
+            }
+            out.push(rec);
+        }
+        out
+    }
+}
+
+/// ASP.NET `web.config` / `app.config`: connection strings and credential app-settings.
+struct WebConfigParser;
+
+impl SecretParser for WebConfigParser {
+    fn name(&self) -> &'static str {
+        "web.config"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[
+            Trigger::FileName("web.config"),
+            Trigger::FileName("app.config"),
+            Trigger::Extension(".config"),
+        ]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut out = Vec::new();
+
+        // <add name="X" connectionString="...Password=...;User ID=..." />
+        for cs in attr_values(&text, "connectionString") {
+            let lower = cs.to_ascii_lowercase();
+            if lower.contains("password") || lower.contains("pwd") {
+                out.push(
+                    FoundSecret::new("connection-string")
+                        .secret(cs)
+                        .note(format!("{} connectionString", ctx.name)),
+                );
+            }
+        }
+
+        // <add key="..." value="..." /> where the key names a credential.
+        let keys = attr_values(&text, "key");
+        let values = attr_values(&text, "value");
+        for (k, v) in keys.iter().zip(values.iter()) {
+            let kl = k.to_ascii_lowercase();
+            if (kl.contains("password") || kl.contains("pwd") || kl.contains("secret"))
+                && !v.is_empty()
+            {
+                out.push(
+                    FoundSecret::new("appsetting")
+                        .user(k.clone())
+                        .secret(v.clone())
+                        .note(format!("{} appSetting", ctx.name)),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Windows unattended-install answer files: plaintext local/admin passwords.
+struct UnattendParser;
+
+impl SecretParser for UnattendParser {
+    fn name(&self) -> &'static str {
+        "unattend"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[
+            Trigger::FileName("unattend.xml"),
+            Trigger::FileName("autounattend.xml"),
+            Trigger::FileName("sysprep.xml"),
+            Trigger::FileName("sysprep.inf"),
+            Trigger::FileName("unattended.xml"),
+        ]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut out = Vec::new();
+        // Values live in <Password><Value>...</Value></Password> (optionally base64 if
+        // PlainText=false); capture the <Value> contents.
+        for val in element_values(&text, "Value") {
+            if val.trim().is_empty() {
+                continue;
+            }
+            // Heuristic: unattend passwords are often base64 of "<pw>Password". We surface the raw
+            // value; the plaintext-vs-base64 call is left to review (mark encrypted if PlainText=false).
+            let plain_text_false = text.to_ascii_lowercase().contains("<plaintext>false");
+            let mut rec = FoundSecret::new("unattend-password")
+                .secret(val.clone())
+                .note(format!("{} <Value>", ctx.name));
+            if plain_text_false {
+                rec = rec.encrypted();
+            }
+            out.push(rec);
+        }
+        out
+    }
+}
+
+/// Unix `.netrc`: machine/login/password lines.
+struct NetrcParser;
+
+impl SecretParser for NetrcParser {
+    fn name(&self) -> &'static str {
+        "netrc"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName(".netrc"), Trigger::FileName("_netrc")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut machine = None;
+        let mut login = None;
+        let mut out = Vec::new();
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        let mut i = 0;
+        while i + 1 < toks.len() {
+            match toks[i] {
+                "machine" => machine = Some(toks[i + 1].to_string()),
+                "login" => login = Some(toks[i + 1].to_string()),
+                "password" => {
+                    let mut rec = FoundSecret::new("netrc").secret(toks[i + 1].to_string());
+                    if let Some(l) = &login {
+                        rec = rec.user(l.clone());
+                    }
+                    if let Some(m) = &machine {
+                        rec = rec.note(format!("machine {m}"));
+                    }
+                    out.push(rec);
+                }
+                _ => {}
+            }
+            i += 2;
+        }
+        out
+    }
+}
+
+/// `.rdp` files: saved RDP username and the DPAPI-sealed password blob (`password 51:b:`).
+struct RdpParser;
+
+impl SecretParser for RdpParser {
+    fn name(&self) -> &'static str {
+        "rdp"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::Extension(".rdp")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut user = None;
+        let mut host = None;
+        let mut pw_blob = None;
+        for line in text.lines() {
+            let l = line.trim();
+            if let Some(v) = l.strip_prefix("username:s:") {
+                user = Some(v.trim().to_string());
+            } else if let Some(v) = l.strip_prefix("full address:s:") {
+                host = Some(v.trim().to_string());
+            } else if let Some(v) = l.strip_prefix("password 51:b:") {
+                pw_blob = Some(v.trim().to_string());
+            }
+        }
+        let mut out = Vec::new();
+        if pw_blob.is_some() || user.is_some() {
+            let mut rec = FoundSecret::new("rdp").note(format!(
+                "{}{}",
+                ctx.name,
+                host.map(|h| format!(" -> {h}")).unwrap_or_default()
+            ));
+            if let Some(u) = user {
+                rec = rec.user(u);
+            }
+            if let Some(b) = pw_blob {
+                // 51:b is a DPAPI blob (user's context) — not plaintext.
+                rec = rec.secret(b).encrypted();
+            }
+            out.push(rec);
+        }
+        out
+    }
+}
+
+/// PowerShell console history: command lines that embed credentials.
+struct PshHistoryParser;
+
+impl SecretParser for PshHistoryParser {
+    fn name(&self) -> &'static str {
+        "powershell-history"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("consolehost_history.txt")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let l = line.trim();
+            let low = l.to_ascii_lowercase();
+            let interesting = low.contains("password")
+                || low.contains("-asplaintext")
+                || low.contains("convertto-securestring")
+                || low.contains("/user:")
+                || low.contains("net use");
+            if interesting && !l.is_empty() {
+                out.push(
+                    FoundSecret::new("powershell-history")
+                        .secret(l.to_string())
+                        .note(ctx.name.to_string()),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// KeePass databases: flagged for offline cracking (content is opaque, not parsed).
+struct KeepassParser;
+
+impl SecretParser for KeepassParser {
+    fn name(&self) -> &'static str {
+        "keepass-db"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::Extension(".kdbx"), Trigger::Extension(".kdb")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        vec![FoundSecret::new("keepass-db")
+            .note(format!(
+                "{} — KeePass database; crack master password offline",
+                ctx.name
+            ))
+            .encrypted()]
+    }
+}
+
+/// SNMP daemon config: community strings (ro/rw).
+struct SnmpParser;
+
+impl SecretParser for SnmpParser {
+    fn name(&self) -> &'static str {
+        "snmp-community"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[
+            Trigger::FileName("snmpd.conf"),
+            Trigger::FileName("snmp.conf"),
+        ]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with('#') {
+                continue;
+            }
+            let mut push = |kind: &str, community: &str| {
+                if !community.is_empty() {
+                    out.push(
+                        FoundSecret::new("snmp-community")
+                            .secret(community.to_string())
+                            .note(format!("{} ({kind})", ctx.name)),
+                    );
+                }
+            };
+            if let Some(rest) = l.strip_prefix("rocommunity ") {
+                push("ro", rest.split_whitespace().next().unwrap_or(""));
+            } else if let Some(rest) = l.strip_prefix("rwcommunity ") {
+                push("rw", rest.split_whitespace().next().unwrap_or(""));
+            } else if let Some(rest) = l.strip_prefix("com2sec ") {
+                // com2sec <name> <source> <community>
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                if let Some(c) = fields.get(2) {
+                    push("com2sec", c);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Extract the text content of every `<tag>...</tag>` (shallow, no nesting). ASCII-case tag match.
+fn element_values(text: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&open) {
+        let start = from + rel + open.len();
+        if let Some(endrel) = lower[start..].find(&close) {
+            out.push(text[start..start + endrel].trim().to_string());
+            from = start + endrel + close.len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract the string value of a JSON key: finds `"<key>"`, then the first `"..."` after the
+/// following colon. Good enough for config blobs whose values are quoted scalars (e.g. base64);
+/// not a general JSON parser (no escaped-quote handling, which base64 values never need).
+fn json_string_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after = text.find(&needle)? + needle.len();
+    let rest = &text[after..];
+    let colon = rest.find(':')?;
+    let rest = &rest[colon + 1..];
+    let open = rest.find('"')?;
+    let rest = &rest[open + 1..];
+    let close = rest.find('"')?;
+    Some(rest[..close].to_string())
+}
+
+/// Chromium "Local State" (`Local State`, no extension — Chrome/Edge/Brave): `os_crypt.encrypted_key`
+/// is the browser's master key for saved passwords and cookies, stored as base64 of the ASCII tag
+/// `DPAPI` followed by a DPAPI blob. Reported as the inner blob (hex, encrypted) so offline DPAPI
+/// decryption — or the scan's DPAPI resolver — can unseal it to the AES-256-GCM key.
+struct ChromeLocalStateParser;
+
+impl SecretParser for ChromeLocalStateParser {
+    fn name(&self) -> &'static str {
+        "chrome-master-key"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("Local State")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let Some(b64) = json_string_value(&text, "encrypted_key") else {
+            return Vec::new();
+        };
+        let Some(raw) = crypto::b64_decode_bytes(&b64) else {
+            return Vec::new();
+        };
+        // Chromium prefixes the DPAPI blob with the ASCII tag "DPAPI".
+        let blob = raw
+            .strip_prefix(b"DPAPI".as_slice())
+            .unwrap_or(raw.as_slice());
+        if blob.is_empty() {
+            return Vec::new();
+        }
+        let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+        vec![FoundSecret::new("chrome-master-key")
+            .secret(hex)
+            .note(format!(
+                "{} os_crypt.encrypted_key (DPAPI-sealed browser AES key)",
+                ctx.name
+            ))
+            .encrypted()]
+    }
+}
+
+/// HashiCorp Vault CLI token cache (`.vault-token`, usually `~/.vault-token`): the whole file is a
+/// bare Vault token (`hvs.…`, `s.…`, or a UUID). High-value — a live token to a secrets manager.
+struct VaultTokenParser;
+
+impl SecretParser for VaultTokenParser {
+    fn name(&self) -> &'static str {
+        "hashicorp-vault-token"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName(".vault-token")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let token = text.trim();
+        // A token cache holds exactly one whitespace-free token; anything else isn't one.
+        if token.is_empty() || token.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        vec![FoundSecret::new("hashicorp-vault-token")
+            .secret(token.to_string())
+            .note("Vault CLI token (.vault-token)")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Registry;
+
+    fn run(name: &str, body: &str) -> Vec<FoundSecret> {
+        let ctx = FileCtx {
+            name,
+            path: name,
+            bytes: body.as_bytes(),
+        };
+        Registry::with_defaults().parse_file(&ctx)
+    }
+
+    #[test]
+    fn gpp_decrypts_cpassword() {
+        let xml = r#"<Groups><User name="x"><Properties userName="CORP\svc"
+            cpassword="j1Uyj3Vx8TY9LtLZil2uAuZkFQA/4latT76ZwgdHdhw"/></User></Groups>"#;
+        let found = run("groups.xml", xml);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].username.as_deref(), Some("CORP\\svc"));
+        assert_eq!(found[0].secret.as_deref(), Some("Local*P4ssword!"));
+        assert!(found[0].decrypted);
+    }
+
+    #[test]
+    fn gpp_skips_empty_cpassword() {
+        let xml = r#"<Groups><User cpassword=""/></Groups>"#;
+        assert!(run("groups.xml", xml).is_empty());
+    }
+
+    #[test]
+    fn webconfig_connstr_and_appsetting() {
+        let xml = r#"<configuration>
+            <connectionStrings>
+              <add name="db" connectionString="Server=s;User ID=sa;Password=P@ss1;"/>
+            </connectionStrings>
+            <appSettings><add key="ApiPassword" value="hunter2"/></appSettings>
+            </configuration>"#;
+        let found = run("web.config", xml);
+        assert!(found.iter().any(
+            |f| f.kind == "connection-string" && f.secret.as_deref().unwrap().contains("P@ss1")
+        ));
+        assert!(found
+            .iter()
+            .any(|f| f.kind == "appsetting" && f.secret.as_deref() == Some("hunter2")));
+    }
+
+    #[test]
+    fn netrc_parsed() {
+        let found = run(
+            ".netrc",
+            "machine ftp.example.com login bob password s3cr3t\n",
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].username.as_deref(), Some("bob"));
+        assert_eq!(found[0].secret.as_deref(), Some("s3cr3t"));
+    }
+
+    #[test]
+    fn unattend_value() {
+        let xml = r#"<AutoLogon><Password><Value>SuperSecret</Value><PlainText>true</PlainText></Password></AutoLogon>"#;
+        let found = run("unattend.xml", xml);
+        assert!(found
+            .iter()
+            .any(|f| f.secret.as_deref() == Some("SuperSecret") && f.decrypted));
+    }
+
+    #[test]
+    fn chrome_local_state_extracts_dpapi_master_key() {
+        use base64::Engine;
+        // Chromium stores base64("DPAPI" + <DPAPI blob>); here a stand-in blob body.
+        let raw = [b"DPAPI".as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]].concat();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let json =
+            format!("{{\"os_crypt\":{{\"audit_enabled\":true,\"encrypted_key\":\"{b64}\"}}}}");
+        let found = run("Local State", &json);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "chrome-master-key");
+        assert!(!found[0].decrypted);
+        // Inner blob stored as hex (the "DPAPI" tag stripped).
+        assert_eq!(found[0].secret.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn chrome_local_state_without_key_is_empty() {
+        assert!(run("Local State", "{\"os_crypt\":{}}").is_empty());
+    }
+
+    #[test]
+    fn vault_token_extracted() {
+        let found = run(".vault-token", "hvs.CAESIJ1a2b3c4d5e6f7g8h9i0\n");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "hashicorp-vault-token");
+        assert_eq!(
+            found[0].secret.as_deref(),
+            Some("hvs.CAESIJ1a2b3c4d5e6f7g8h9i0")
+        );
+        assert!(found[0].decrypted);
+        // A non-token blob in the file (whitespace) is rejected.
+        assert!(run(".vault-token", "this is not a token").is_empty());
+    }
+
+    #[test]
+    fn rdp_blob_marked_encrypted() {
+        let rdp = "full address:s:dc01.corp.local\r\nusername:s:CORP\\admin\r\npassword 51:b:01000000AABB\r\n";
+        let found = run("session.rdp", rdp);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].username.as_deref(), Some("CORP\\admin"));
+        assert_eq!(found[0].secret.as_deref(), Some("01000000AABB"));
+        assert!(!found[0].decrypted);
+        assert!(found[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("dc01.corp.local"));
+    }
+
+    #[test]
+    fn psh_history_hits_credential_lines() {
+        let hist = "Get-Process\nnet use \\\\srv\\c$ /user:CORP\\adm P@ss\nls\n";
+        let found = run("ConsoleHost_history.txt", hist);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].secret.as_deref().unwrap().contains("/user:"));
+    }
+
+    #[test]
+    fn keepass_flagged() {
+        let found = run("secrets.kdbx", "binary kdbx content");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "keepass-db");
+        assert!(!found[0].decrypted);
+    }
+
+    #[test]
+    fn snmp_communities() {
+        let conf = "# comment\nrocommunity public 10.0.0.0/8\nrwcommunity s3cr3t\n";
+        let found = run("snmpd.conf", conf);
+        assert!(found.iter().any(|f| f.secret.as_deref() == Some("public")));
+        assert!(found.iter().any(|f| f.secret.as_deref() == Some("s3cr3t")));
+    }
+}

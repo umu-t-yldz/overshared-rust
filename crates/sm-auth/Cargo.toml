@@ -1,0 +1,17 @@
+[package]
+name = "sm-auth"
+version = "0.1.0"
+edition = "2021"
+description = "Credential model and authentication material for ShareMapper (NTLM/PtH/Kerberos via sspi, added incrementally)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "1"
+
+# sspi integration (NTLM / pass-the-hash / Kerberos / Negotiate) is wired behind this feature
+# once the session-setup layer in sm-smb needs it; the credential model below is dependency-free
+# and always available so the rest of the tree can build and test without a crypto stack.
+[features]
+default = []
+sspi-auth = []

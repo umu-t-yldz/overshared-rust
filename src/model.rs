@@ -1,0 +1,149 @@
+//! Core data model shared across the scan pipeline.
+
+use serde::{Deserialize, Serialize};
+
+/// A target computer, from AD discovery or a supplied host list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Computer {
+    /// Best name to connect with (dNSHostName if known, else cn/host string).
+    pub name: String,
+    pub dns_hostname: Option<String>,
+    pub operating_system: Option<String>,
+    /// Whether TCP/445 was found reachable during the port-filter stage.
+    pub reachable_445: bool,
+}
+
+impl Computer {
+    pub fn new<S: Into<String>>(name: S) -> Self {
+        Computer {
+            name: name.into(),
+            dns_hostname: None,
+            operating_system: None,
+            reachable_445: false,
+        }
+    }
+}
+
+/// Allow or Deny ACE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessType {
+    Allow,
+    Deny,
+}
+
+impl std::fmt::Display for AccessType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AccessType::Allow => write!(f, "Allow"),
+            AccessType::Deny => write!(f, "Deny"),
+        }
+    }
+}
+
+/// A single access-control entry on a share.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareAcl {
+    pub computer: String,
+    pub share_name: String,
+    pub share_path: Option<String>,
+    pub share_remark: Option<String>,
+    /// Trustee / principal, e.g. `Everyone`, `DEMO\\Domain Users`.
+    pub identity: String,
+    /// Human-readable permission string, e.g. `Read`, `Change`, `Full`.
+    pub permissions: String,
+    pub access_type: AccessType,
+}
+
+/// An SMB share together with the ACLs collected for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Share {
+    pub computer: String,
+    pub name: String,
+    pub path: Option<String>,
+    pub remark: Option<String>,
+    pub acls: Vec<ShareAcl>,
+}
+
+/// Why a finding was flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RiskLevel {
+    /// Excessive read access granted to a broad group.
+    ExcessiveRead,
+    /// Excessive write access granted to a broad group.
+    ExcessiveWrite,
+    /// Share name is inherently high risk (e.g. `c$`, `wwwroot`).
+    HighRisk,
+}
+
+impl std::fmt::Display for RiskLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RiskLevel::ExcessiveRead => write!(f, "Excessive Read"),
+            RiskLevel::ExcessiveWrite => write!(f, "Excessive Write"),
+            RiskLevel::HighRisk => write!(f, "High Risk"),
+        }
+    }
+}
+
+/// A flagged ACL / share.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub computer: String,
+    pub share_name: String,
+    pub share_path: Option<String>,
+    pub identity: String,
+    pub permissions: String,
+    pub risk: RiskLevel,
+    pub reason: String,
+}
+
+/// A file or folder found while crawling a readable share.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub computer: String,
+    pub share_name: String,
+    pub unc_path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub created: Option<String>,
+    pub modified: Option<String>,
+    pub accessed: Option<String>,
+    pub interesting: bool,
+    pub interest_reason: Option<String>,
+    /// File bytes read over the SMB session during a pure-Rust crawl, so secret parsing works for
+    /// a remote / pass-the-hash identity that has no OS UNC session to this host. `None` for
+    /// OS-UNC and local crawls (those read from `unc_path` on demand). Never serialized into
+    /// reports — this holds raw file contents.
+    #[serde(skip)]
+    pub content: Option<Vec<u8>>,
+}
+
+/// A credential/secret recovered from a crawled file by the `sm-secrets` engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretFinding {
+    pub computer: String,
+    pub share_name: String,
+    pub relative_path: String,
+    pub unc_path: String,
+    /// Parser/source kind, e.g. `gpp-cpassword`, `connection-string`, `aws-credentials`.
+    pub kind: String,
+    pub username: Option<String>,
+    pub secret: Option<String>,
+    pub note: Option<String>,
+    /// True if `secret` is plaintext; false if still encoded/encrypted (DPAPI, base64, …).
+    pub decrypted: bool,
+}
+
+/// Aggregate results of a full scan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanResults {
+    pub domain: Option<String>,
+    pub computers: Vec<Computer>,
+    pub shares: Vec<Share>,
+    pub files: Vec<FileEntry>,
+    pub findings: Vec<Finding>,
+    pub secrets: Vec<SecretFinding>,
+    pub started: String,
+    pub finished: String,
+}
