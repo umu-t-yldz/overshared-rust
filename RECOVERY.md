@@ -73,12 +73,21 @@ Lab credentials are test-only and must **never** be committed to git — documen
 
 ## Git / GitHub
 
-- **Local git:** not yet initialized (git binary not installed as of this writing).
-- **GitHub remote:** none yet. Pushing is **blocked on GitHub credentials from the user** (a PAT or
-  an interactive `gh auth login`). The repo should be **private** (security tooling; avoids leaking
-  the user's email/project). Repo root = `rust/` only (do NOT publish the parent `Scripts/`).
-- The VMware snapshot the user takes captures the full working tree, so progress survives a reboot
-  even before GitHub is wired up.
+- **git binary:** portable MinGit at `C:\Users\Administrator\opt\mingit\cmd\git.exe` (git 2.56.1;
+  not on PATH — call by full path). Installed because winget/choco/git were all absent.
+- **Local git:** INITIALIZED in `rust/`, branch `main`. Identity is neutral
+  (`ShareMapper Dev <sharemapper-dev@localhost>`) to avoid committing the user's private email —
+  change if a real identity is wanted. `core.autocrlf=false`.
+  - Initial commit: **`c2e6da7`** ("parity-plus rewrite snapshot", 203 tests green).
+- **GitHub remote:** none yet. Push is blocked on two things, both needing the user:
+  1. **gh / install:** Chocolatey bootstrap is **denied by the Claude Code auto-mode classifier**
+     ("Undermining Oversight" — it runs remote code via `iex`). `gh` can instead be fetched as a
+     portable zip (same method that worked for MinGit), or the user bootstraps choco via `!`.
+  2. **GitHub auth:** needs a fine-grained PAT (repo scope) via `GH_TOKEN`, or an interactive
+     `gh auth login` the user runs. Repo should be **private**; root = `rust/` only (never publish
+     the parent `Scripts/`, which is NetSPI's original PowerShell).
+- The VMware snapshot captures the full working tree + local git history, so progress survives a
+  reboot even before GitHub is wired up.
 
 ## RESUME HERE (next actions, in order)
 
