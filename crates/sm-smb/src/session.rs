@@ -91,6 +91,9 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
 
     // Leg 2: send the NTLM AUTHENTICATE (type-3).
     let auth = ntlm::build_authenticate(&nt, &user, &domain, WORKSTATION, &challenge, &negotiate);
+
+    conn.session_key = auth.exported_session_key;
+
     let req2 = SessionSetupRequest {
         security_mode: wire::security_mode::SIGNING_ENABLED as u8,
         security_buffer: &auth.message,
@@ -106,7 +109,21 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
         return Err(classify(status2));
     }
 
-    conn.session_key = auth.exported_session_key;
+    // Session is up. If the server negotiated signing, enable it now so every subsequent request
+    // (TREE_CONNECT onward) carries a valid signature. Modern Windows (Server 2025 / Win11 24H2)
+    // enforces signing on an authenticated, non-guest session even when RequireSecuritySignature
+    // is off: an unsigned TREE_CONNECT after an otherwise-successful auth is rejected with
+    // STATUS_ACCESS_DENIED. The two SESSION_SETUP legs themselves stay unsigned, which the server
+    // accepts when it only *enables* (does not *require*) signing — the Server 2025 default;
+    // signing a setup leg instead draws STATUS_INVALID_PARAMETER. We negotiate up to 3.0.2 only,
+    // so the SMB 3.1.1 preauth-integrity hash never applies here (pass `&[]`).
+    let server_signs = conn.server_security_mode
+        & (wire::security_mode::SIGNING_ENABLED | wire::security_mode::SIGNING_REQUIRED)
+        != 0;
+    if server_signs {
+        conn.enable_signing(&[]);
+    }
+
     Ok(())
 }
 

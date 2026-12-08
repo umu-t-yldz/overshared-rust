@@ -44,6 +44,9 @@ pub struct Connection {
     /// True when large-MTU was negotiated (dialect 2.1.0+ and the server advertised the cap),
     /// so a single READ may exceed 64 KiB up to `max_read`.
     pub large_mtu: bool,
+    /// Server's SecurityMode from NEGOTIATE (SIGNING_ENABLED / SIGNING_REQUIRED bits); 0 until
+    /// negotiated. Drives whether the authenticated session signs its requests.
+    pub server_security_mode: u16,
     /// NTLM-exported session key (for SMB2 signing); zero until authenticated.
     pub session_key: [u8; 16],
     /// When set, every outgoing message is signed (see [`Connection::enable_signing`]). `None`
@@ -67,6 +70,7 @@ impl Connection {
             session_id: 0,
             max_read: 0,
             large_mtu: false,
+            server_security_mode: 0,
             session_key: [0u8; 16],
             signer: None,
         })
@@ -149,6 +153,7 @@ impl Connection {
         let resp = NegotiateResponse::parse(&msg)?;
         self.dialect = resp.dialect;
         self.max_read = resp.max_read;
+        self.server_security_mode = resp.security_mode;
         self.large_mtu = resp.dialect >= wire::dialect::SMB_2_1_0
             && (resp.capabilities & wire::cap::LARGE_MTU) != 0;
         Ok(resp)

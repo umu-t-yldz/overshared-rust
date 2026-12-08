@@ -102,6 +102,15 @@ NOT required (toggleable).
   (incl. rclone `pass` decrypted to `potato` end-to-end), 15 findings — 3 credential-exposure,
   3 high-value-data (Backup/Source/Database roles correctly fingerprinted), excessive-write on
   `Public`, high-risk names on `ADMIN$`/`C$`/`wwwroot`. All correct vs. lab design.
+- **Pure-Rust backend + pass-the-hash + SMB3 signing live-verified (2026-12-08):** `--pure -u
+  SHAREMAPPERWIND\smlab_admin -p <pw>` and `--nt-hash <hash> -u SHAREMAPPERWIND\smlab_admin` both
+  produce findings **identical to the native backend**. This required a code fix (commit after
+  580bd6e): signing is now auto-enabled after session setup, because Server 2025 enforces SMB
+  signing on an authenticated session even with `RequireSecuritySignature=False` (an unsigned
+  TREE_CONNECT → STATUS_ACCESS_DENIED). Lab prep for this: `smlab_admin` added to local
+  Administrators + `LocalAccountTokenFilterPolicy=1` (HKLM\…\Policies\System) so a local-admin
+  remote token can enumerate. The pw and its NT hash are in `C:\ShareMapperLab\LAB-CREDENTIALS.txt`
+  (on-box only); recompute the NT hash any time via `certutil -hashfile <utf16le-pw> MD4`.
 
 **Stage B (NOT DONE — reboots the box → kills the session):** promote to `lab.local` single-node
 forest for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.** Before running
@@ -127,9 +136,10 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
 1. Confirm gates still green: `.\build.ps1 test`.
 2. **Finish the GitHub safety net** (once the user has run the `gh auth login` above): create the
    private repo, push `main`. Do this BEFORE Stage B / any reboot.
-3. **Continue hard-testing against Stage A** (no reboot needed): pure-Rust backend (`--pure`) with
-   `-u smlab_user1 -p <pw>`; pass-the-hash with `--nt-hash` for `smlab_pth`; flip
-   `RequireSecuritySignature` on and re-test the signing path.
+3. **Continue hard-testing against Stage A** (no reboot needed): pure-Rust backend, pass-the-hash,
+   and SMB3 signing are **done/verified**. Remaining: flip `RequireSecuritySignature=$true` on the
+   lab server and make session-setup legs sign correctly (today they draw INVALID_PARAMETER when
+   signed); and a >64 KiB DCERPC pipe-drain against a many-share host.
 4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
    discovery (`--dc`/`--domain`) / MS-BKRP.
 5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
