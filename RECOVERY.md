@@ -5,7 +5,7 @@ from DC promotion, or a lost session), read this file top to bottom before doing
 the single source of truth for *where the project is right now* and *what to do next*. Update it
 whenever state changes materially.
 
-**As of:** 2026-12-07
+**As of:** 2026-12-08
 **Working dir:** `C:\Users\Administrator\Documents\shareMapper\rust` (the Rust tool; the parent
 `shareMapper\` also holds the original PowerShell `Scripts/` — **not** part of the Rust project).
 
@@ -28,18 +28,36 @@ fast-orientation + recovery layer on top of those.
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 49 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
 - Last completed chunk: **(19)** `.boto` + `wpa_supplicant.conf` parsers. See PROGRESS.md "Done" list.
+- **Release binary builds clean** → `target\release\sharemapper.exe` (~3.9 MB).
 
-## How to build & verify (exact environment — this matters)
+## How to build & verify (exact environment — THIS MATTERS, read the gotcha)
+
+Use the repo's **`build.ps1`** — it sets the MinGW linker on PATH and `RUSTFLAGS` in the
+environment (needed so build scripts / proc-macros also get self-contained linking):
 
 ```powershell
-$env:PATH = "C:\Users\Administrator\opt\mingw64\bin;$env:PATH"   # MinGW for x86_64-pc-windows-gnu
-$env:RUSTFLAGS = "-C link-self-contained=yes"
-$cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
 Set-Location C:\Users\Administrator\Documents\shareMapper\rust
-& $cargo fmt --all -- --check            # gate 1
-& $cargo clippy --workspace --all-targets -- -D warnings   # gate 2
-& $cargo test --workspace                # gate 3
-& $cargo run --quiet --example sample_report   # regenerates sample-report/ShareMapperReport.html
+.\build.ps1 test       # cargo test  (gates)
+.\build.ps1 release    # cargo build --release  -> target\release\sharemapper.exe
+.\build.ps1            # debug build
+```
+
+If invoking cargo by hand, replicate build.ps1 EXACTLY and note two traps:
+- **Do NOT pass `--target x86_64-pc-windows-gnu`.** The host toolchain already *is* that triple;
+  adding `--target` switches cargo into cross-compile mode and the **build-script** link fails with
+  `cannot find -lws2_32 / -lkernel32 / …`. Build with no `--target`; output lands in `target\release\`
+  (not `target\x86_64-pc-windows-gnu\release\`). The external MinGW at `opt\mingw64` provides the
+  Windows import libs; Rust's `link-self-contained=yes` provides the CRT.
+- **Never pipe a native exe through `2>&1`** in PowerShell 5.1 — cargo writes progress to stderr, and
+  merging streams turns the first line into a terminating error (trips `ErrorActionPreference=Stop`
+  and aborts the build mid-way). Run cargo unredirected and trust `$LASTEXITCODE`.
+
+Manual recipe (if build.ps1 is unavailable):
+```powershell
+$ErrorActionPreference = "Continue"
+$env:Path = "C:\Users\Administrator\opt\mingw64\bin;$env:USERPROFILE\.cargo\bin;" + $env:Path
+$env:RUSTFLAGS = "-C link-self-contained=yes"
+cargo build --release --manifest-path C:\Users\Administrator\Documents\shareMapper\rust\Cargo.toml
 ```
 
 ## Invariants / gotchas (don't rediscover these)
@@ -49,7 +67,16 @@ Set-Location C:\Users\Administrator\Documents\shareMapper\rust
 - **Turkish locale** — use ASCII/ordinal case ops only (`to_ascii_lowercase`, `eq_ignore_ascii_case`);
   culture-sensitive case folding breaks on I/i. (memory: `env-turkish-locale`)
 - After any `Edit`, re-run `cargo fmt --all` before the fmt gate (formatting reflow is expected).
-- Build artifacts: `target/` is ~5.4 GB and is gitignored — never commit it.
+- Build artifacts: `target/` is multi-GB and is gitignored — never commit it.
+
+## Toolchain installed on this box (2026-12-08)
+
+- **Chocolatey 2.7.5** at `C:\ProgramData\chocolatey`.
+- **GitHub CLI `gh` 2.106.1** at `C:\Program Files\GitHub CLI\gh.exe` (no choco shim; call full path).
+- **git 2.56.1** at `C:\Program Files\Git\cmd\git.exe` (full install; prefer over the old portable
+  MinGit at `opt\mingit`).
+- **Privilege block is LIFTED** — the user added a PowerShell allow rule / changed mode, so registry
+  writes, local-user creation, choco bootstrap, etc. now succeed (previously classifier-denied).
 
 ## Lab environment
 
@@ -58,41 +85,51 @@ e2e, pass-the-hash, signing-required, Kerberos, LDAP discovery, MS-BKRP) can be 
 
 **Box facts:** `sharemapperwind\administrator`, elevated admin; VMware guest; **WORKGROUP**;
 Server 2025; AD-DS / DNS / Hyper-V installable; FS-FileServer installed; SMB signing currently
-NOT required (toggleable); git/gh/winget NOT installed.
+NOT required (toggleable).
 
-**Plan (user approved "go all the way: Stage A + DC promotion"):**
-- **Stage A (WORKGROUP, no reboot, reversible):** local test accounts (one for pass-the-hash),
-  shares with varied ACLs, planted secret files (GPP, web.config, rclone.conf, .boto, …), toggle
-  `RequireSecuritySignature`. Test remote auth / PtH / crawl / secrets / signing against this host.
-- **Stage B (reboots the box → kills the session):** promote to `lab.local` single-node forest for
-  Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.**
+**LAB STATE: STAGE A BUILT (2026-12-08).** Root `C:\ShareMapperLab`. Builder (durable copy):
+`C:\ShareMapperLab\_build\stageA.ps1` (re-runnable/idempotent).
+- **3 local users + group** `smlab_users`: `smlab_user1`, `smlab_svc`, `smlab_pth` (the last for
+  pass-the-hash tests). Password is in `C:\ShareMapperLab\LAB-CREDENTIALS.txt` (**on-box only, never
+  committed**). Password-policy gotcha: the password must share **no 3+ char token** with any
+  account name or display name, or `New-LocalUser` throws `InvalidPasswordException`.
+- **6 shares** with varied ACLs + planted synthetic secrets:
+  `Public` (Everyone Change), `Finance$` (Everyone Read, web.config creds), `Backups` (Auth Users
+  Read, .bak/.vhdx → Backup role), `SourceCode` (Everyone Read, rclone.conf/.boto/wpa/id_rsa →
+  Source role), `SQLData$` (Auth Users Read, .mdf/.ldf → Database role), `wwwroot` (Everyone Read,
+  unattend.xml → Web role).
+- **First hard test PASSED (loopback, native backend):** 9 shares enumerated, 8 secrets recovered
+  (incl. rclone `pass` decrypted to `potato` end-to-end), 15 findings — 3 credential-exposure,
+  3 high-value-data (Backup/Source/Database roles correctly fingerprinted), excessive-write on
+  `Public`, high-risk names on `ADMIN$`/`C$`/`wwwroot`. All correct vs. lab design.
 
-**LAB STATE: NOT BUILT YET.** (Update this line as stages complete.)
-Lab credentials are test-only and must **never** be committed to git — document them in a local
-`lab/` note that is gitignored, not here.
+**Stage B (NOT DONE — reboots the box → kills the session):** promote to `lab.local` single-node
+forest for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.** Before running
+dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapshot.
 
 ## Git / GitHub
 
-- **git binary:** portable MinGit at `C:\Users\Administrator\opt\mingit\cmd\git.exe` (git 2.56.1;
-  not on PATH — call by full path). Installed because winget/choco/git were all absent.
-- **Local git:** INITIALIZED in `rust/`, branch `main`. Identity is neutral
-  (`ShareMapper Dev <sharemapper-dev@localhost>`) to avoid committing the user's private email —
-  change if a real identity is wanted. `core.autocrlf=false`.
-  - Initial commit: **`c2e6da7`** ("parity-plus rewrite snapshot", 203 tests green).
-- **GitHub remote:** none yet. Push is blocked on two things, both needing the user:
-  1. **gh / install:** Chocolatey bootstrap is **denied by the Claude Code auto-mode classifier**
-     ("Undermining Oversight" — it runs remote code via `iex`). `gh` can instead be fetched as a
-     portable zip (same method that worked for MinGit), or the user bootstraps choco via `!`.
-  2. **GitHub auth:** needs a fine-grained PAT (repo scope) via `GH_TOKEN`, or an interactive
-     `gh auth login` the user runs. Repo should be **private**; root = `rust/` only (never publish
-     the parent `Scripts/`, which is NetSPI's original PowerShell).
+- **git:** `C:\Program Files\Git\cmd\git.exe`. Local repo INITIALIZED in `rust/`, branch `main`.
+  Identity is neutral (`ShareMapper Dev <sharemapper-dev@localhost>`) to avoid committing the user's
+  private email. `core.autocrlf=false`.
+  - Commits: `c2e6da7` (initial, 203 tests) → `7fa43b7` (RECOVERY) → **this update**.
+- **GitHub remote: NOT wired yet.** The *install* blocker is resolved (`gh` is installed). Remaining:
+  **auth** — the user supplies a classic PAT (repo scope). To keep it out of this transcript, the
+  user runs, in a SEPARATE terminal (RDP), not via the in-session `!`:
+  `"<TOKEN>" | & "C:\Program Files\GitHub CLI\gh.exe" auth login --hostname github.com --git-protocol https --with-token`
+  Then verify here with `gh auth status` (never prints the token) and `gh repo create` a **private**
+  repo whose root = `rust/` only (never publish the parent `Scripts/`, NetSPI's original PowerShell).
 - The VMware snapshot captures the full working tree + local git history, so progress survives a
   reboot even before GitHub is wired up.
 
 ## RESUME HERE (next actions, in order)
 
-1. Confirm gates still green (commands above).
-2. Finish the git safety net: install git, `git init` in `rust/`, commit, then push to the private
-   GitHub repo **once the user provides GitHub auth**.
-3. Build the lab: Stage A, then Stage B (reboot — come back to this file).
-4. Continue the roadmap "Next (in order)" list in PROGRESS.md.
+1. Confirm gates still green: `.\build.ps1 test`.
+2. **Finish the GitHub safety net** (once the user has run the `gh auth login` above): create the
+   private repo, push `main`. Do this BEFORE Stage B / any reboot.
+3. **Continue hard-testing against Stage A** (no reboot needed): pure-Rust backend (`--pure`) with
+   `-u smlab_user1 -p <pw>`; pass-the-hash with `--nt-hash` for `smlab_pth`; flip
+   `RequireSecuritySignature` on and re-test the signing path.
+4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
+   discovery (`--dc`/`--domain`) / MS-BKRP.
+5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
