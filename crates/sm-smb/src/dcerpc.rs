@@ -158,6 +158,27 @@ pub fn parse_response(buf: &[u8]) -> Result<Vec<u8>, DceError> {
     Ok(stub)
 }
 
+/// True when `buf` holds a *complete* DCERPC message: a run of whole PDUs ending in one whose
+/// `PFC_LAST` flag is set. Used to decide when a multi-PDU response has been fully drained from a
+/// message-mode named pipe, where each PDU arrives as its own pipe message — the transceive IOCTL
+/// returns only the first, so the caller must keep reading until this returns true. A partial
+/// trailing PDU (frag_len overruns `buf`), or a run of non-last PDUs, means more remains.
+pub fn message_complete(buf: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos + 16 <= buf.len() {
+        let pfc = buf[pos + 3];
+        let frag_len = u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        if frag_len < 16 || pos + frag_len > buf.len() {
+            return false; // partial PDU — need more bytes
+        }
+        if pfc & PFC_LAST != 0 {
+            return true; // reached the final fragment
+        }
+        pos += frag_len;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +240,31 @@ mod tests {
         let mut buf = response_pdu(PFC_FIRST | PFC_LAST, &a);
         buf.extend_from_slice(&[0xFF; 8]); // trailing junk after a complete single response
         assert_eq!(parse_response(&buf).unwrap(), a);
+    }
+
+    #[test]
+    fn message_complete_detects_pfc_last() {
+        // A single FIRST|LAST PDU is complete.
+        let one = response_pdu(PFC_FIRST | PFC_LAST, &[0u8; 16]);
+        assert!(message_complete(&one));
+
+        // A lone FIRST (not last) fragment is NOT complete — more PDUs must follow.
+        let first_only = response_pdu(PFC_FIRST, &[0u8; 16]);
+        assert!(!message_complete(&first_only));
+
+        // FIRST + LAST together are complete; the final PDU's PFC_LAST is what ends it.
+        let mut two = response_pdu(PFC_FIRST, &[1u8; 32]);
+        two.extend_from_slice(&response_pdu(PFC_LAST, &[2u8; 24]));
+        assert!(message_complete(&two));
+
+        // A truncated trailing PDU (frag_len claims more than present) is incomplete.
+        let mut truncated = response_pdu(PFC_FIRST, &[3u8; 32]);
+        let whole = response_pdu(PFC_LAST, &[4u8; 40]);
+        truncated.extend_from_slice(&whole[..whole.len() - 10]); // drop the tail of the last PDU
+        assert!(!message_complete(&truncated));
+
+        // Empty buffer is not a complete message.
+        assert!(!message_complete(&[]));
     }
 
     #[test]

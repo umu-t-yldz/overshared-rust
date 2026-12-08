@@ -24,7 +24,7 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **203 tests green** (root 84, sm-secrets 84, sm-smb 25, sm-auth 8, integration 2; +1 doctest ignored).
+- **204 tests green** (root 84, sm-secrets 84, sm-smb 26, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 49 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
 - Last completed chunk: **(19)** `.boto` + `wpa_supplicant.conf` parsers. See PROGRESS.md "Done" list.
@@ -111,6 +111,10 @@ NOT required (toggleable).
   Administrators + `LocalAccountTokenFilterPolicy=1` (HKLM\…\Policies\System) so a local-admin
   remote token can enumerate. The pw and its NT hash are in `C:\ShareMapperLab\LAB-CREDENTIALS.txt`
   (on-box only); recompute the NT hash any time via `certutil -hashfile <utf16le-pw> MD4`.
+- **Many-share enumeration fixed + live-verified (2026-12-08):** a 500-share stress test exposed a
+  DCERPC multi-PDU truncation bug (share list silently returned 0 shares on hosts with more than
+  ~one fragment of shares); fixed by draining the pipe until a `PFC_LAST` fragment
+  (`dcerpc::message_complete`). Re-verified: all 509 shares enumerate.
 
 **Stage B (NOT DONE — reboots the box → kills the session):** promote to `lab.local` single-node
 forest for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.** Before running

@@ -94,24 +94,24 @@ pub async fn pipe_transceive(
 
     let msg = conn.recv().await?;
     let (status, mut output) = wire::parse_ioctl_output(&msg)?;
-    // The common case — the whole DCERPC response fit in one buffer — returns here unchanged
-    // (this is the live-verified single-shot path).
-    if status == wire::status::SUCCESS {
-        return Ok(output);
-    }
-    if status != wire::STATUS_BUFFER_OVERFLOW {
+    if status != wire::status::SUCCESS && status != wire::STATUS_BUFFER_OVERFLOW {
         return Err(match status {
             wire::status::ACCESS_DENIED => SessionError::AccessDenied,
             other => SessionError::UnexpectedStatus(other),
         });
     }
-    // STATUS_BUFFER_OVERFLOW: the response (e.g. a long NetrShareEnum share list) is larger than
-    // one IOCTL output buffer. Drain the remainder of the message by issuing SMB2 READs on the
-    // same pipe handle — each READ returns the next chunk, carrying STATUS_BUFFER_OVERFLOW while
-    // more of the message remains and STATUS_SUCCESS on the final chunk. Without this, the share
-    // list silently truncates on hosts with many shares. (Pipes are not seekable; offset = 0.)
+    // A DCERPC response can span several PDUs, and on a *message-mode* named pipe each PDU arrives
+    // as its own pipe message — the transceive IOCTL above returns only the FIRST one. A short
+    // reply (BIND_ACK, or an enum that fits a single fragment carrying PFC_LAST) is already
+    // complete, so the loop never runs and the live-verified single-shot path is preserved. When
+    // the response is fragmented (e.g. a long NetrShareEnum share list on a host with hundreds of
+    // shares), keep reading messages and appending until the PDU stream ends with a PFC_LAST
+    // fragment. Each chunk may carry STATUS_SUCCESS (a whole message) or STATUS_BUFFER_OVERFLOW (a
+    // message larger than our read buffer); both carry data, so completion is decided structurally
+    // via `dcerpc::message_complete`, not by status — relying on SUCCESS alone truncated the list
+    // to the first fragment and broke NDR decoding. (Pipes are not seekable; offset = 0.)
     const DRAIN_CAP: usize = 8 * 1024 * 1024; // safety ceiling
-    loop {
+    while !crate::dcerpc::message_complete(&output) {
         if output.len() > DRAIN_CAP {
             break;
         }
@@ -128,11 +128,9 @@ pub async fn pipe_transceive(
         let msg = conn.recv().await?;
         let h = wire::peek_header(&msg)?;
         match classify_pipe_drain(h.status) {
-            PipeDrain::AppendAndStop => {
-                output.extend(wire::parse_read_data(&msg)?);
-                break; // final chunk of the message
-            }
-            PipeDrain::Append => {
+            // Both a complete message (SUCCESS) and a partial one (BUFFER_OVERFLOW) carry data;
+            // append and let `message_complete` decide when the whole PDU stream has arrived.
+            PipeDrain::Append | PipeDrain::AppendAndStop => {
                 let chunk = wire::parse_read_data(&msg)?;
                 if chunk.is_empty() {
                     break;
