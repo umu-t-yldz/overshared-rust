@@ -109,14 +109,18 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
         return Err(classify(status2));
     }
 
-    // Session is up. If the server negotiated signing, enable it now so every subsequent request
-    // (TREE_CONNECT onward) carries a valid signature. Modern Windows (Server 2025 / Win11 24H2)
-    // enforces signing on an authenticated, non-guest session even when RequireSecuritySignature
-    // is off: an unsigned TREE_CONNECT after an otherwise-successful auth is rejected with
-    // STATUS_ACCESS_DENIED. The two SESSION_SETUP legs themselves stay unsigned, which the server
-    // accepts when it only *enables* (does not *require*) signing — the Server 2025 default;
-    // signing a setup leg instead draws STATUS_INVALID_PARAMETER. We negotiate up to 3.0.2 only,
-    // so the SMB 3.1.1 preauth-integrity hash never applies here (pass `&[]`).
+    // If the server negotiated signing, enable it now so every subsequent request (TREE_CONNECT
+    // onward) is signed. Modern Windows (Server 2025 / Win11 24H2) enforces signing on an
+    // authenticated, non-guest session even when RequireSecuritySignature is OFF — an unsigned
+    // post-auth request is rejected with STATUS_ACCESS_DENIED — so this is mandatory against the
+    // common "enabled, not required" default, and is live-verified there (NTLMv2 + pass-the-hash).
+    //
+    // The two SESSION_SETUP legs stay unsigned. Signing the final leg — which a signing-*required*
+    // server (e.g. a domain controller, or `RequireSecuritySignature=$true`) demands — draws
+    // STATUS_INVALID_PARAMETER from Server 2025 on dialect 3.0.2 even with a correct AES-CMAC
+    // signature: such servers expect the SMB 3.1.1 signed session-setup flow (preauth integrity).
+    // Supporting signing-required targets therefore waits on 3.1.1 negotiate contexts (tracked in
+    // PROGRESS.md). We negotiate up to 3.0.2 only, so the 3.1.1 preauth hash never applies (`&[]`).
     let server_signs = conn.server_security_mode
         & (wire::security_mode::SIGNING_ENABLED | wire::security_mode::SIGNING_REQUIRED)
         != 0;

@@ -141,9 +141,11 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
 2. **Finish the GitHub safety net** (once the user has run the `gh auth login` above): create the
    private repo, push `main`. Do this BEFORE Stage B / any reboot.
 3. **Continue hard-testing against Stage A** (no reboot needed): pure-Rust backend, pass-the-hash,
-   and SMB3 signing are **done/verified**. Remaining: flip `RequireSecuritySignature=$true` on the
-   lab server and make session-setup legs sign correctly (today they draw INVALID_PARAMETER when
-   signed); and a >64 KiB DCERPC pipe-drain against a many-share host.
+   SMB3 signing (enabled-not-required), and a 509-share multi-PDU enumeration are **done/verified**.
+   Remaining big item: **SMB 3.1.1 negotiate contexts (preauth integrity)** — tested 2026-12-08
+   that a `RequireSecuritySignature=$true` Server 2025 rejects a signed 3.0.2 session-setup leg with
+   STATUS_INVALID_PARAMETER (needs the 3.1.1 signed-setup flow, not a sign.rs bug). This is the
+   prerequisite for signing-required hosts and for Stage B (DCs require signing).
 4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
    discovery (`--dc`/`--domain`) / MS-BKRP.
 5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
