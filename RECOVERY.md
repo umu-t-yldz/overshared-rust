@@ -5,7 +5,7 @@ from DC promotion, or a lost session), read this file top to bottom before doing
 the single source of truth for *where the project is right now* and *what to do next*. Update it
 whenever state changes materially.
 
-**As of:** 2026-12-08
+**As of:** 2026-12-09
 **Working dir:** `C:\Users\Administrator\Documents\shareMapper\rust` (the Rust tool; the parent
 `shareMapper\` also holds the original PowerShell `Scripts/` — **not** part of the Rust project).
 
@@ -24,10 +24,10 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **204 tests green** (root 84, sm-secrets 84, sm-smb 26, sm-auth 8, integration 2; +1 doctest ignored).
+- **205 tests green** (root 84, sm-secrets 84, sm-smb 27, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 49 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(19)** `.boto` + `wpa_supplicant.conf` parsers. See PROGRESS.md "Done" list.
+- Last completed chunk: **(23)** SMB 3.1.1 negotiate contexts + preauth-integrity signing against a signing-REQUIRED Server 2025 (pure + pass-the-hash live-verified, dialect 0x0311). See PROGRESS.md "Done" list.
 - **Release binary builds clean** → `target\release\sharemapper.exe` (~3.9 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)
@@ -140,12 +140,14 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
 1. Confirm gates still green: `.\build.ps1 test`.
 2. **Finish the GitHub safety net** (once the user has run the `gh auth login` above): create the
    private repo, push `main`. Do this BEFORE Stage B / any reboot.
-3. **Continue hard-testing against Stage A** (no reboot needed): pure-Rust backend, pass-the-hash,
-   SMB3 signing (enabled-not-required), and a 509-share multi-PDU enumeration are **done/verified**.
-   Remaining big item: **SMB 3.1.1 negotiate contexts (preauth integrity)** — tested 2026-12-08
-   that a `RequireSecuritySignature=$true` Server 2025 rejects a signed 3.0.2 session-setup leg with
-   STATUS_INVALID_PARAMETER (needs the 3.1.1 signed-setup flow, not a sign.rs bug). This is the
-   prerequisite for signing-required hosts and for Stage B (DCs require signing).
+3. **Hard-testing against Stage A is DONE/verified** (no reboot needed): pure-Rust backend,
+   pass-the-hash, SMB3 signing (enabled-not-required), a 509-share multi-PDU enumeration, and —
+   as of chunk 23 — **SMB 3.1.1 negotiate contexts + preauth-integrity signing against a
+   signing-REQUIRED host** (SecurityMode=0x3). Live finding: a *signed* session-setup leg is
+   rejected with STATUS_INVALID_PARAMETER even on a required server, but an *unsigned* final leg is
+   accepted; so we send it unsigned, fold it into the preauth hash, and sign from TREE_CONNECT on
+   with the 3.1.1 key. Also handles interim STATUS_PENDING async responses (`recv_final`).
 4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
-   discovery (`--dc`/`--domain`) / MS-BKRP.
+   discovery (`--dc`/`--domain`) / MS-BKRP. **DCs require signing — now supported.** Push to GitHub
+   (step 2) BEFORE this reboot.
 5. Continue the roadmap "Next (in order)" list in PROGRESS.md.

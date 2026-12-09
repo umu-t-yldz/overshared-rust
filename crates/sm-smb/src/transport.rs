@@ -5,6 +5,7 @@
 //! forward. It is the layer the authenticated session (SPNEGO/NTLM/Kerberos, next increment)
 //! and the command helpers (tree-connect, create, query-directory, DCERPC) build on.
 
+use sha2::{Digest, Sha512};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -52,6 +53,10 @@ pub struct Connection {
     /// When set, every outgoing message is signed (see [`Connection::enable_signing`]). `None`
     /// (the default) sends unsigned, preserving behaviour against servers that do not require it.
     pub signer: Option<crate::sign::Signer>,
+    /// Running SMB 3.1.1 preauth-integrity hash (SHA-512 over NEGOTIATE + SESSION_SETUP messages,
+    /// starting from 64 zero bytes). Only meaningful when 3.1.1 is negotiated; it feeds the
+    /// signing-key derivation for the final, signed session-setup leg.
+    pub preauth_hash: [u8; 64],
 }
 
 impl Connection {
@@ -73,19 +78,41 @@ impl Connection {
             server_security_mode: 0,
             session_key: [0u8; 16],
             signer: None,
+            preauth_hash: [0u8; 64],
         })
     }
 
     /// Turn on SMB2/3 message signing for every subsequent send, deriving the signer from the
     /// negotiated dialect and the authenticated session key. `preauth_hash` is the running
-    /// preauth-integrity hash (SMB 3.1.1 only); pass `&[]` for 3.0.x / 2.x. Call after a
-    /// successful session setup. Idempotent.
+    /// preauth-integrity hash (SMB 3.1.1 only); pass `&[]` for 3.0.x / 2.x. Call once the session
+    /// key — and, for 3.1.1, the final preauth hash — is available. Idempotent.
     pub fn enable_signing(&mut self, preauth_hash: &[u8]) {
         self.signer = Some(crate::sign::Signer::new(
             &self.session_key,
             self.dialect,
             preauth_hash,
         ));
+    }
+
+    /// Fold one raw SMB2 message (header + body, no Direct-TCP frame) into the running SMB 3.1.1
+    /// preauth-integrity hash: `hash = SHA-512(hash || msg)`. A signed message must be hashed with
+    /// its 16-byte Signature field still zero (the peer zeroes it before hashing too), which is
+    /// why the final session-setup leg is folded in *before* it is signed.
+    pub fn update_preauth(&mut self, msg: &[u8]) {
+        let mut h = Sha512::new();
+        h.update(self.preauth_hash);
+        h.update(msg);
+        self.preauth_hash.copy_from_slice(&h.finalize());
+    }
+
+    /// Convenience wrapper over [`update_preauth`](Self::update_preauth) for a message given as a
+    /// header plus an already-encoded body, matching exactly what [`send`](Self::send) puts on the
+    /// wire (prior to signing).
+    pub fn preauth_update_message(&mut self, header: &Header, body: &[u8]) {
+        let mut w = Writer::new();
+        header.encode(&mut w);
+        w.bytes(body);
+        self.update_preauth(w.as_slice());
     }
 
     fn next_message_id(&mut self) -> u64 {
@@ -125,6 +152,26 @@ impl Connection {
         Ok(())
     }
 
+    /// Receive the next *final* SMB2 message, transparently discarding any interim async responses.
+    ///
+    /// An async-capable server may answer a request with an interim response (`SMB2_FLAGS_ASYNC`
+    /// set + `STATUS_PENDING`) that carries no payload, then send the real response once the work
+    /// completes (MS-SMB2 3.3.4.1). Callers that expect a single reply must skip these, or they
+    /// mis-parse the zero-length interim as the result. Bounded so a misbehaving peer cannot spin.
+    pub async fn recv_final(&mut self) -> Result<Vec<u8>> {
+        for _ in 0..16 {
+            let msg = self.recv().await?;
+            let h = wire::peek_header(&msg)?;
+            if h.status == wire::status::PENDING && (h.flags & wire::flags::ASYNC_COMMAND) != 0 {
+                continue; // interim async response; wait for the final one
+            }
+            return Ok(msg);
+        }
+        Err(SmbError::Protocol(
+            "too many interim (STATUS_PENDING) responses",
+        ))
+    }
+
     /// Receive one framed SMB2 message (header + body).
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
         tokio::time::timeout(OP_TIMEOUT, async {
@@ -147,9 +194,14 @@ impl Connection {
         let header = self.request_header(Command::Negotiate, 0);
         let mut body = Writer::new();
         NegotiateRequest::new(self.client_guid).encode(&mut body);
+        // Fold the NEGOTIATE request into the preauth-integrity hash. This is used only if the
+        // server then selects 3.1.1; it is cheap and harmless for the lower dialects.
+        self.preauth_update_message(&header, body.as_slice());
         self.send(&header, body.as_slice()).await?;
 
         let msg = self.recv().await?;
+        // Fold the NEGOTIATE response in (the raw received bytes are what both peers hash).
+        self.update_preauth(&msg);
         let resp = NegotiateResponse::parse(&msg)?;
         self.dialect = resp.dialect;
         self.max_read = resp.max_read;
@@ -200,13 +252,15 @@ mod tests {
             "negotiated dialect 0x{:04x}, max_read {}",
             resp.dialect, resp.max_read
         );
-        // A real Windows/Samba server must pick one of the dialects we offered.
+        // A real Windows/Samba server must pick one of the dialects we offered. Modern Windows
+        // (Server 2025 / Win11) selects 3.1.1 now that we advertise the preauth-integrity context.
         assert!(
             [
                 dialect::SMB_2_0_2,
                 dialect::SMB_2_1_0,
                 dialect::SMB_3_0_0,
                 dialect::SMB_3_0_2,
+                dialect::SMB_3_1_1,
             ]
             .contains(&resp.dialect),
             "unexpected dialect 0x{:04x}",

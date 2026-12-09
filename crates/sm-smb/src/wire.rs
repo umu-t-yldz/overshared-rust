@@ -353,45 +353,91 @@ pub mod cap {
     pub const LARGE_MTU: u32 = 0x0000_0004;
 }
 
-/// A NEGOTIATE request body (dialects up to 3.0.2; 3.1.1 negotiate-contexts are added in a
-/// follow-up increment).
+/// A NEGOTIATE request body. When 3.1.1 is offered (the default), a Preauth-Integrity
+/// Capabilities negotiate context (SHA-512) is appended, which MS-SMB2 requires for that dialect.
 #[derive(Debug, Clone)]
 pub struct NegotiateRequest {
     pub dialects: Vec<u16>,
     pub security_mode: u16,
     pub capabilities: u32,
     pub client_guid: [u8; 16],
+    /// Salt for the SMB 3.1.1 preauth-integrity context. When non-empty *and* 3.1.1 is in
+    /// `dialects`, [`encode`](Self::encode) emits the negotiate context; otherwise it writes the
+    /// legacy (<=3.0.2) body with a zero ClientStartTime.
+    pub preauth_salt: Vec<u8>,
 }
 
 impl NegotiateRequest {
-    /// Default client offer: 2.0.2 .. 3.0.2, signing enabled.
+    /// Default client offer: 2.0.2 .. 3.1.1, signing enabled, with a random 32-byte salt for the
+    /// 3.1.1 preauth-integrity context.
     pub fn new(client_guid: [u8; 16]) -> Self {
+        let mut salt = [0u8; 32];
+        // The salt need not be secret, only present and varied; a failure here is non-fatal.
+        getrandom::getrandom(&mut salt).ok();
         NegotiateRequest {
             dialects: vec![
                 dialect::SMB_2_0_2,
                 dialect::SMB_2_1_0,
                 dialect::SMB_3_0_0,
                 dialect::SMB_3_0_2,
+                dialect::SMB_3_1_1,
             ],
             security_mode: security_mode::SIGNING_ENABLED,
             // Advertise large-MTU so the server grants READs above 64 KiB (it is ignored by
             // 2.0.2, honoured from 2.1.0 on).
             capabilities: cap::LARGE_MTU,
             client_guid,
+            preauth_salt: salt.to_vec(),
         }
     }
 
-    /// Encode body (the caller prepends the SMB2 header).
+    /// Whether this offer carries the SMB 3.1.1 preauth-integrity negotiate context.
+    pub fn offers_311(&self) -> bool {
+        !self.preauth_salt.is_empty() && self.dialects.contains(&dialect::SMB_3_1_1)
+    }
+
+    /// Encode body (the caller prepends the 64-byte SMB2 header). Negotiate-context offsets are
+    /// written relative to the start of that header.
     pub fn encode(&self, w: &mut Writer) {
+        let offers_311 = self.offers_311();
         w.u16(36); // StructureSize (fixed part, per spec, even though dialects follow)
         w.u16(self.dialects.len() as u16);
         w.u16(self.security_mode);
         w.u16(0); // Reserved
         w.u32(self.capabilities);
         w.bytes(&self.client_guid);
-        w.u64(0); // ClientStartTime (no 3.1.1 negotiate contexts offered)
+        // For 3.1.1 this 8-byte slot becomes NegotiateContextOffset(4)+Count(2)+Reserved2(2);
+        // otherwise it is ClientStartTime (0).
+        let ctx_off_field = w.len();
+        if offers_311 {
+            w.u32(0); // NegotiateContextOffset — patched once the context position is known
+            w.u16(1); // NegotiateContextCount (preauth integrity only)
+            w.u16(0); // Reserved2
+        } else {
+            w.u64(0); // ClientStartTime
+        }
         for d in &self.dialects {
             w.u16(*d);
+        }
+        if offers_311 {
+            // Contexts are 8-byte aligned from the message start; the header is 64 bytes (a
+            // multiple of 8), so aligning the body length to 8 aligns the absolute offset too.
+            w.align(8);
+            let ctx_start = w.len();
+            w.patch(
+                ctx_off_field,
+                &((HEADER_LEN + ctx_start) as u32).to_le_bytes(),
+            );
+            // SMB2_PREAUTH_INTEGRITY_CAPABILITIES (MS-SMB2 2.2.3.1.1), ContextType 0x0001.
+            let salt = &self.preauth_salt;
+            let data_len = 2 + 2 + 2 + salt.len(); // HashAlgCount + SaltLength + 1 algo + salt
+            w.u16(0x0001); // ContextType
+            w.u16(data_len as u16); // DataLength
+            w.u32(0); // Reserved
+            w.u16(1); // HashAlgorithmCount
+            w.u16(salt.len() as u16); // SaltLength
+            w.u16(0x0001); // HashAlgorithm[0] = SHA-512 (the only defined value)
+            w.bytes(salt);
         }
     }
 }
@@ -463,6 +509,8 @@ impl NegotiateResponse {
 /// NTSTATUS values we branch on.
 pub mod status {
     pub const SUCCESS: u32 = 0x0000_0000;
+    /// Interim async response: the server will follow up with the real response (MS-SMB2 3.3.4.1).
+    pub const PENDING: u32 = 0x0000_0103;
     pub const MORE_PROCESSING_REQUIRED: u32 = 0xC000_0016;
     pub const LOGON_FAILURE: u32 = 0xC000_006D;
     pub const ACCESS_DENIED: u32 = 0xC000_0022;
@@ -695,6 +743,12 @@ pub fn parse_ioctl_output(msg: &[u8]) -> Result<(u32, Vec<u8>)> {
     let mut r = Reader::new(msg);
     let hdr = Header::parse(&mut r)?;
     let ssize = r.u16()?;
+    if ssize == 9 {
+        // SMB2 ERROR response (StructureSize 9) — or an interim/async response — carries no IOCTL
+        // output; the reason is in the header status. Surface it so the caller can branch on it
+        // (e.g. STATUS_PENDING, STATUS_ACCESS_DENIED) instead of failing opaquely on the size.
+        return Ok((hdr.status, Vec::new()));
+    }
     if ssize != 49 {
         return Err(WireError::BadStructureSize {
             got: ssize,
@@ -1015,18 +1069,49 @@ mod tests {
     }
 
     #[test]
-    fn negotiate_request_encode() {
+    fn negotiate_request_encode_311_context() {
         let req = NegotiateRequest::new([0xAB; 16]);
+        assert!(req.offers_311());
         let mut w = Writer::new();
         req.encode(&mut w);
         let b = w.into_vec();
-        // StructureSize 36, DialectCount 4.
+        // StructureSize 36, DialectCount 5 (2.0.2 .. 3.1.1).
         assert_eq!(u16::from_le_bytes([b[0], b[1]]), 36);
-        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 4);
-        // Fixed 36 bytes + 4 dialects * 2.
-        assert_eq!(b.len(), 36 + 8);
-        // First dialect at offset 36.
+        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 5);
+        // First and last dialects in the array (array starts at offset 36).
         assert_eq!(u16::from_le_bytes([b[36], b[37]]), dialect::SMB_2_0_2);
+        assert_eq!(u16::from_le_bytes([b[44], b[45]]), dialect::SMB_3_1_1);
+        // NegotiateContextCount (offset 32) = 1.
+        assert_eq!(u16::from_le_bytes([b[32], b[33]]), 1);
+        // NegotiateContextOffset (offset 28) is absolute from the header start and 8-byte aligned.
+        let ctx_off = u32::from_le_bytes([b[28], b[29], b[30], b[31]]) as usize;
+        assert_eq!(ctx_off % 8, 0, "negotiate context must be 8-byte aligned");
+        let ctx = ctx_off - HEADER_LEN; // offset into the body
+                                        // First (only) context: preauth integrity (0x0001), SHA-512, 32-byte salt.
+        assert_eq!(u16::from_le_bytes([b[ctx], b[ctx + 1]]), 0x0001);
+        let data_len = u16::from_le_bytes([b[ctx + 2], b[ctx + 3]]) as usize;
+        assert_eq!(data_len, 2 + 2 + 2 + 32);
+        assert_eq!(u16::from_le_bytes([b[ctx + 8], b[ctx + 9]]), 1); // HashAlgorithmCount
+        assert_eq!(u16::from_le_bytes([b[ctx + 10], b[ctx + 11]]), 32); // SaltLength
+        assert_eq!(u16::from_le_bytes([b[ctx + 12], b[ctx + 13]]), 0x0001); // SHA-512
+                                                                            // Whole body = aligned (fixed + dialects) + the 8-byte context header + its data.
+        assert_eq!(b.len(), ctx + 8 + data_len);
+    }
+
+    #[test]
+    fn negotiate_request_legacy_body_without_salt() {
+        // With no salt the encoder must fall back to the pre-3.1.1 body (ClientStartTime = 0).
+        let mut req = NegotiateRequest::new([0xAB; 16]);
+        req.dialects.pop(); // drop 3.1.1
+        req.preauth_salt.clear();
+        assert!(!req.offers_311());
+        let mut w = Writer::new();
+        req.encode(&mut w);
+        let b = w.into_vec();
+        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 4); // 4 dialects now
+        assert_eq!(b.len(), 36 + 8); // fixed 36 + 4 dialects, no contexts
+                                     // ClientStartTime slot (offset 28, 8 bytes) is zero.
+        assert_eq!(&b[28..36], &[0u8; 8]);
     }
 
     #[test]

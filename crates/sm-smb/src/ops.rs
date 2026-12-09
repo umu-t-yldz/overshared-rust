@@ -21,7 +21,7 @@ pub async fn tree_connect(conn: &mut Connection, unc: &str) -> Result<Tree, Sess
     TreeConnectRequest { path_utf16: &path }.encode(&mut body);
     conn.send(&header, body.as_slice()).await?;
 
-    let msg = conn.recv().await?;
+    let msg = conn.recv_final().await?;
     let h = wire::peek_header(&msg)?;
     if h.status != wire::status::SUCCESS {
         return Err(match h.status {
@@ -44,7 +44,7 @@ pub async fn tree_disconnect(conn: &mut Connection, tree_id: u32) -> Result<(), 
     body.u16(4); // StructureSize
     body.u16(0); // Reserved
     conn.send(&header, body.as_slice()).await?;
-    let _ = conn.recv().await?;
+    let _ = conn.recv_final().await?;
     Ok(())
 }
 
@@ -63,7 +63,7 @@ pub async fn create_pipe(
     .encode(&mut body);
     conn.send(&header, body.as_slice()).await?;
 
-    let msg = conn.recv().await?;
+    let msg = conn.recv_final().await?;
     let h = wire::peek_header(&msg)?;
     if h.status != wire::status::SUCCESS {
         return Err(match h.status {
@@ -92,7 +92,7 @@ pub async fn pipe_transceive(
     .encode(&mut body);
     conn.send(&header, body.as_slice()).await?;
 
-    let msg = conn.recv().await?;
+    let msg = conn.recv_final().await?;
     let (status, mut output) = wire::parse_ioctl_output(&msg)?;
     if status != wire::status::SUCCESS && status != wire::STATUS_BUFFER_OVERFLOW {
         return Err(match status {
@@ -125,7 +125,7 @@ pub async fn pipe_transceive(
         .encode(&mut body);
         conn.send(&header, body.as_slice()).await?;
 
-        let msg = conn.recv().await?;
+        let msg = conn.recv_final().await?;
         let h = wire::peek_header(&msg)?;
         match classify_pipe_drain(h.status) {
             // Both a complete message (SUCCESS) and a partial one (BUFFER_OVERFLOW) carry data;
@@ -191,7 +191,7 @@ pub async fn open(
     .encode(&mut body);
     conn.send(&header, body.as_slice()).await?;
 
-    let msg = conn.recv().await?;
+    let msg = conn.recv_final().await?;
     let h = wire::peek_header(&msg)?;
     if h.status != wire::status::SUCCESS {
         return Err(match h.status {
@@ -225,7 +225,7 @@ pub async fn list_directory(
         conn.send(&header, body.as_slice()).await?;
         first = false;
 
-        let msg = conn.recv().await?;
+        let msg = conn.recv_final().await?;
         let h = wire::peek_header(&msg)?;
         if h.status == wire::STATUS_NO_MORE_FILES {
             break;
@@ -287,7 +287,7 @@ pub async fn read_file(
         .encode(&mut body);
         conn.send(&header, body.as_slice()).await?;
 
-        let msg = conn.recv().await?;
+        let msg = conn.recv_final().await?;
         let h = wire::peek_header(&msg)?;
         if h.status == wire::STATUS_END_OF_FILE {
             break;
@@ -320,7 +320,7 @@ pub async fn close(
     let mut body = wire::Writer::new();
     wire::CloseRequest { file_id }.encode(&mut body);
     conn.send(&header, body.as_slice()).await?;
-    let _ = conn.recv().await?;
+    let _ = conn.recv_final().await?;
     Ok(())
 }
 

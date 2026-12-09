@@ -63,6 +63,10 @@ fn ntlm_material(cred: &Credential) -> Result<([u8; 16], String, String)> {
 /// and `conn.session_key` are populated.
 pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()> {
     let (nt, user, domain) = ntlm_material(cred)?;
+    let is_311 = conn.dialect == wire::dialect::SMB_3_1_1;
+    let server_signs = conn.server_security_mode
+        & (wire::security_mode::SIGNING_ENABLED | wire::security_mode::SIGNING_REQUIRED)
+        != 0;
 
     // Leg 1: send the NTLM NEGOTIATE (type-1) as the security buffer.
     let negotiate = ntlm::build_negotiate();
@@ -73,6 +77,11 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
     let header = conn.request_header(Command::SessionSetup, 0);
     let mut body = wire::Writer::new();
     req.encode(&mut body);
+    // On 3.1.1 every NEGOTIATE/SESSION_SETUP message feeds the preauth-integrity hash; this leg
+    // is unsigned (no session key yet), so the hashed bytes equal the wire bytes.
+    if is_311 {
+        conn.preauth_update_message(&header, body.as_slice());
+    }
     conn.send(&header, body.as_slice()).await?;
 
     let msg = conn.recv().await?;
@@ -82,6 +91,9 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
     }
     // The server assigns the session id here; echo it on the next leg.
     conn.session_id = session_id;
+    if is_311 {
+        conn.update_preauth(&msg); // interim (type-2) response is unsigned
+    }
 
     let resp = SessionSetupResponse::parse(&msg)?;
     if resp.security_buffer.is_empty() {
@@ -101,6 +113,16 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
     let header2 = conn.request_header(Command::SessionSetup, 0); // carries session_id now
     let mut body2 = wire::Writer::new();
     req2.encode(&mut body2);
+
+    // Send the final (type-3) leg UNSIGNED. Modern Windows — even a signing-*required* server
+    // (SecurityMode has SIGNING_REQUIRED) — accepts an unsigned session-setup leg and enforces
+    // signing only on subsequent requests; a *signed* 3.0.2/3.1.1 session-setup leg is instead
+    // rejected with STATUS_INVALID_PARAMETER. On 3.1.1 we still fold this request into the preauth
+    // hash (unsigned bytes, exactly what the server hashes) so the signing key we derive next
+    // matches the server's.
+    if is_311 {
+        conn.preauth_update_message(&header2, body2.as_slice());
+    }
     conn.send(&header2, body2.as_slice()).await?;
 
     let msg2 = conn.recv().await?;
@@ -109,23 +131,16 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
         return Err(classify(status2));
     }
 
-    // If the server negotiated signing, enable it now so every subsequent request (TREE_CONNECT
-    // onward) is signed. Modern Windows (Server 2025 / Win11 24H2) enforces signing on an
-    // authenticated, non-guest session even when RequireSecuritySignature is OFF — an unsigned
-    // post-auth request is rejected with STATUS_ACCESS_DENIED — so this is mandatory against the
-    // common "enabled, not required" default, and is live-verified there (NTLMv2 + pass-the-hash).
-    //
-    // The two SESSION_SETUP legs stay unsigned. Signing the final leg — which a signing-*required*
-    // server (e.g. a domain controller, or `RequireSecuritySignature=$true`) demands — draws
-    // STATUS_INVALID_PARAMETER from Server 2025 on dialect 3.0.2 even with a correct AES-CMAC
-    // signature: such servers expect the SMB 3.1.1 signed session-setup flow (preauth integrity).
-    // Supporting signing-required targets therefore waits on 3.1.1 negotiate contexts (tracked in
-    // PROGRESS.md). We negotiate up to 3.0.2 only, so the 3.1.1 preauth hash never applies (`&[]`).
-    let server_signs = conn.server_security_mode
-        & (wire::security_mode::SIGNING_ENABLED | wire::security_mode::SIGNING_REQUIRED)
-        != 0;
+    // Enable signing for every subsequent request (TREE_CONNECT onward). Modern Windows (Server
+    // 2025 / Win11 24H2) enforces signing on an authenticated, non-guest session even when
+    // RequireSecuritySignature is OFF — an unsigned post-auth request is rejected with
+    // STATUS_ACCESS_DENIED. For 3.1.1 the signing key is derived from the final preauth-integrity
+    // hash (which now includes the final, unsigned session-setup request); for 3.0.x / 2.x the key
+    // comes straight from the session key (empty preauth hash).
     if server_signs {
-        conn.enable_signing(&[]);
+        let preauth = conn.preauth_hash;
+        let ctx: &[u8] = if is_311 { &preauth } else { &[] };
+        conn.enable_signing(ctx);
     }
 
     Ok(())
