@@ -125,21 +125,26 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
 - **git:** `C:\Program Files\Git\cmd\git.exe`. Local repo INITIALIZED in `rust/`, branch `main`.
   Identity is neutral (`ShareMapper Dev <sharemapper-dev@localhost>`) to avoid committing the user's
   private email. `core.autocrlf=false`.
-  - Commits: `c2e6da7` (initial, 203 tests) → `7fa43b7` (RECOVERY) → **this update**.
-- **GitHub remote: NOT wired yet.** The *install* blocker is resolved (`gh` is installed). Remaining:
-  **auth** — the user supplies a classic PAT (repo scope). To keep it out of this transcript, the
-  user runs, in a SEPARATE terminal (RDP), not via the in-session `!`:
-  `"<TOKEN>" | & "C:\Program Files\GitHub CLI\gh.exe" auth login --hostname github.com --git-protocol https --with-token`
-  Then verify here with `gh auth status` (never prints the token) and `gh repo create` a **private**
-  repo whose root = `rust/` only (never publish the parent `Scripts/`, NetSPI's original PowerShell).
-- The VMware snapshot captures the full working tree + local git history, so progress survives a
-  reboot even before GitHub is wired up.
+  - Commits: `c2e6da7` (initial, 203 tests) → … → `2a51976` (chunk 26, SMB3 encryption) → **this update**.
+- **GitHub remote: WIRED & PUSHED (2026-12-09).** Private repo **`umu-t-yldz/sharemapper-rust`**
+  (`origin`, root = `rust/` only; the parent `Scripts/` / NetSPI PowerShell is NOT in it). `main`
+  tracks `origin/main`. `gh` is already authenticated (classic PAT, `repo` scope, account
+  `umu-t-yldz`) — verify with `gh auth status`; the token is never printed here.
+  - **Routine push:** `git push` (just works). Before any new push, run a secret scan: `git grep`
+    the tracked tree for the lab password and NT hash (read them from
+    `C:\ShareMapperLab\LAB-CREDENTIALS.txt`) and for the user's email domain — each match count must
+    be zero. Do NOT paste those literal values into this or any tracked file; keep the scan patterns
+    out of the repo. (Synthetic `smlab_*` usernames are fine.) Lab secrets live only in
+    `LAB-CREDENTIALS.txt` (outside the repo, gitignored).
+- The VMware snapshot still captures the full working tree + local git history as a second safety net
+  (see `SNAPSHOT-DEFENDER.md`); GitHub is the off-box one.
 
 ## RESUME HERE (next actions, in order)
 
 1. Confirm gates still green: `.\build.ps1 test`.
-2. **Finish the GitHub safety net** (once the user has run the `gh auth login` above): create the
-   private repo, push `main`. Do this BEFORE Stage B / any reboot.
+2. **GitHub safety net: DONE.** Private repo `umu-t-yldz/sharemapper-rust` created and `main` pushed
+   (12 commits, in sync). Future work: just `git push` after committing (run the pre-push secret
+   scan above first).
 3. **Hard-testing against Stage A is DONE/verified** (no reboot needed): pure-Rust backend,
    pass-the-hash, SMB3 signing (enabled-not-required), a 509-share multi-PDU enumeration, and —
    as of chunk 23 — **SMB 3.1.1 negotiate contexts + preauth-integrity signing against a
