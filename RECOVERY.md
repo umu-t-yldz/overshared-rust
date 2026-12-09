@@ -149,5 +149,5 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
    with the 3.1.1 key. Also handles interim STATUS_PENDING async responses (`recv_final`).
 4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
    discovery (`--dc`/`--domain`) / MS-BKRP. **DCs require signing — now supported.** Push to GitHub
-   (step 2) BEFORE this reboot.
+   (step 2) AND take a VM snapshot (see `SNAPSHOT-DEFENDER.md`) BEFORE this reboot.
 5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
