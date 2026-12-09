@@ -34,7 +34,7 @@ from the credentials given:
 
 ## Secret extraction
 
-Crawled files are run through `sm-secrets` (a `SecretParser` + `Registry` framework). **54 parsers**:
+Crawled files are run through `sm-secrets` (a `SecretParser` + `Registry` framework). **56 parsers**:
 GPP `cpassword`, `web.config`, unattend/sysprep, `.netrc`, RDP, PowerShell history, KeePass, SNMP,
 SSH private keys, PuTTY `.ppk`, git-credentials, `.npmrc`, `.pypirc`, AWS/s3cmd credentials, `.env`,
 kubeconfig, Docker config, Azure tokens, `my.cnf`, `.pgpass`, `wp-config.php`, Tomcat users,
@@ -50,8 +50,10 @@ Unix `/etc/shadow` hashes, gcloud ADC / GCP service-account keys, OpenVPN `.ovpn
 `wpa_supplicant.conf` (Wi-Fi PSK), **PKCS#12/PFX bundles** (`.pfx`/`.p12` — certificate + private
 key, DER-validated), **Java keystores** (`.jks`/`.jceks`/`cacerts` — magic-identified, `changeit`
 default hint), **OLE DB Data Link** (`.udl`) connection strings, **Firefox/Thunderbird**
-(`logins.json` — NSS-encrypted saved logins, per-site), and **Terraform/OpenTofu**
-(`credentials.tfrc.json` — plaintext Terraform Cloud/Enterprise API token).
+(`logins.json` — NSS-encrypted saved logins, per-site), **Terraform/OpenTofu**
+(`credentials.tfrc.json` — plaintext Terraform Cloud/Enterprise API token), **MSAL token cache**
+(`msal_token_cache.json` — Azure AD access/refresh/id bearer tokens, used by Azure CLI / Azure
+PowerShell), and **GitHub CLI** (`hosts.yml` — `oauth_token` repo/org access tokens).
 
 Known-key / reversible crypto is decoded in place (verified against published or per-spec vectors):
 
@@ -194,14 +196,14 @@ from synthetic data with
 | `sharemapper` (root) | CLI, pipeline, model, analysis, crawl, insights, fingerprint, report (CSV/HTML/JSON/compat) |
 | `crates/sm-auth` | Credential model (password / NT-hash / Kerberos), zeroizing secrets, lockout guard |
 | `crates/sm-smb` | Pure-Rust SMB2/3 client: wire, transport, NTLM, session, **signing** (`sign`), DCERPC, srvsvc, SD/ACL parsing, ops, `client::{enumerate_host, crawl_host}` |
-| `crates/sm-secrets` | Secret-parser framework, 54 parsers, known-key crypto, offline DPAPI (`dpapi`) |
+| `crates/sm-secrets` | Secret-parser framework, 56 parsers, known-key crypto, offline DPAPI (`dpapi`) |
 
 ## Roadmap to parity (and beyond)
 
 - [x] Pure-Rust SMB2/3 backend: auth (password + pass-the-hash), share enum, DACLs, dir listing, READ, large-MTU
 - [x] Windows-native backend (oracle / fast path)
 - [x] Recursive crawl + interesting-file detection; **offline `--local-path`**
-- [x] Secret engine (54 parsers) + GPP/Cisco/WinSCP/VNC/rclone/base64 decode
+- [x] Secret engine (56 parsers) + GPP/Cisco/WinSCP/VNC/rclone/base64 decode
 - [x] Insights (13 rollups incl. heuristic share fingerprints [role: web/db/backup/source/…] + data-exposure [files+bytes on flagged shares] + host-exposure peer-comparison [worst hosts] + replicated-exposed-shares across hosts + folder-groups [cluster shares by identical file-listing fingerprint] + file-age histograms [modified/created]) + interactive dashboard (exposure-by-trustee + data-exposed card + 5 tabs); CSV + `results.json`; `--compat phs` legacy export — **Phase-4 analytics complete**
 - [x] Exposure cross-reference findings: credential-exposure, writable-executable (binary-planting), and high-value-data (broad-readable backup/db/source/mail/VM share) — all HighRisk
 - [x] Heuristic asset fingerprinting (`fingerprint::classify_share` — share role from name + file listing; 9 roles, explainable point score)

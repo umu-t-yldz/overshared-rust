@@ -27,6 +27,8 @@ pub fn all() -> Vec<Box<dyn SecretParser>> {
         Box::new(VaultTokenParser),
         Box::new(FirefoxLoginsParser),
         Box::new(TerraformCloudCredsParser),
+        Box::new(MsalTokenCacheParser),
+        Box::new(GhCliTokenParser),
     ];
     v.extend(keys::parsers());
     v.extend(cloud::parsers());
@@ -548,6 +550,93 @@ impl SecretParser for TerraformCloudCredsParser {
     }
 }
 
+/// MSAL token cache (`msal_token_cache.json` — Azure CLI's `az`, Azure PowerShell, and other MSAL
+/// apps): AccessToken / RefreshToken / IdToken records each hold the live bearer token in a
+/// `"secret"` field. The refresh token is the prize — a long-lived credential to mint Azure AD
+/// access tokens. Reported plaintext (the tokens are usable as-is), paired with the account where
+/// one is present. `credential_type` labels each token when the counts line up 1:1.
+struct MsalTokenCacheParser;
+
+impl SecretParser for MsalTokenCacheParser {
+    fn name(&self) -> &'static str {
+        "msal-token"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("msal_token_cache.json")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let secrets = json_all_string_values(&text, "secret");
+        if secrets.is_empty() {
+            return Vec::new();
+        }
+        let kinds = json_all_string_values(&text, "credential_type");
+        let labelled = kinds.len() == secrets.len();
+        let account = json_all_string_values(&text, "username")
+            .into_iter()
+            .find(|u| !u.is_empty());
+        secrets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(i, s)| {
+                let kind = if labelled { kinds[i].as_str() } else { "token" };
+                let mut rec = FoundSecret::new("msal-token").secret(s).note(format!(
+                    "{} — MSAL {kind} (Azure AD bearer token)",
+                    ctx.name
+                ));
+                if let Some(u) = &account {
+                    rec = rec.user(u.clone());
+                }
+                rec
+            })
+            .collect()
+    }
+}
+
+/// GitHub CLI config (`hosts.yml` — `~/.config/gh/hosts.yml` or `%APPDATA%\GitHub CLI\hosts.yml`):
+/// stores the OAuth token per host as `oauth_token: gho_…` (also `ghu_`/`ghs_`/`ghp_`). A live token
+/// to the user's GitHub — repo, org and often workflow access. Plaintext. Yields nothing for an
+/// unrelated `hosts.yml` (only lines with an `oauth_token` are emitted).
+struct GhCliTokenParser;
+
+impl SecretParser for GhCliTokenParser {
+    fn name(&self) -> &'static str {
+        "github-cli-token"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("hosts.yml")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        // Track the most recent `user:` so a token is attributed to the account above it.
+        let mut user: Option<String> = None;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let l = line.trim();
+            if let Some(v) = l.strip_prefix("user:") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    user = Some(v.to_string());
+                }
+            } else if let Some(v) = l.strip_prefix("oauth_token:") {
+                let tok = v.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let mut rec = FoundSecret::new("github-cli-token")
+                    .secret(tok.to_string())
+                    .note(format!("{} — GitHub CLI OAuth token", ctx.name));
+                if let Some(u) = &user {
+                    rec = rec.user(u.clone());
+                }
+                out.push(rec);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +675,40 @@ mod tests {
         assert_eq!(found[0].kind, "terraform-cloud-token");
         assert_eq!(found[0].secret.as_deref(), Some("xxxx.atlasv1.ZZZZ"));
         assert!(found[0].decrypted, "a .tfrc token is plaintext");
+    }
+
+    #[test]
+    fn msal_token_cache_extracts_labelled_tokens() {
+        let json = r#"{
+          "AccessToken": {"k1": {"credential_type":"AccessToken","secret":"eyJ0.access.AAA","username":"alice@corp.com","home_account_id":"x"}},
+          "RefreshToken": {"k2": {"credential_type":"RefreshToken","secret":"0.ARoA.refresh.BBB","username":"alice@corp.com"}}
+        }"#;
+        let found = run("msal_token_cache.json", json);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|f| f.kind == "msal-token" && f.decrypted));
+        assert!(found
+            .iter()
+            .any(|f| f.secret.as_deref() == Some("0.ARoA.refresh.BBB")
+                && f.note.as_deref().unwrap().contains("RefreshToken")));
+        assert_eq!(found[0].username.as_deref(), Some("alice@corp.com"));
+    }
+
+    #[test]
+    fn gh_cli_token_from_hosts_yml_with_user() {
+        let yml = "github.com:\n    user: monalisa\n    oauth_token: gho_16CharsOfToken\n    git_protocol: https\n";
+        let found = run("hosts.yml", yml);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "github-cli-token");
+        assert_eq!(found[0].secret.as_deref(), Some("gho_16CharsOfToken"));
+        assert_eq!(found[0].username.as_deref(), Some("monalisa"));
+        assert!(found[0].decrypted);
+    }
+
+    #[test]
+    fn unrelated_hosts_yml_yields_nothing() {
+        // A hosts.yml without an oauth_token (e.g. an Ansible inventory) must not emit a secret.
+        let yml = "webservers:\n  hosts:\n    web1.corp:\n      ansible_user: deploy\n";
+        assert!(run("hosts.yml", yml).is_empty());
     }
 
     #[test]
