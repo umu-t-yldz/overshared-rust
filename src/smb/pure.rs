@@ -46,7 +46,7 @@ pub fn crawl_host_files(
     // crawl does not pull every file off the wire.
     let reg = Registry::with_defaults();
     let read_if = |_share: &str, rel: &str, size: u64| -> Option<usize> {
-        if size <= DEFAULT_MAX_SECRET_FILE && reg.wants(base_name(rel)) {
+        if size <= DEFAULT_MAX_SECRET_FILE && reg.wants_path(base_name(rel), rel) {
             Some(size as usize)
         } else {
             None

@@ -47,7 +47,7 @@ fn walk(dir: &Path, registry: &Registry, scanned: &mut usize, hits: &mut usize) 
             Some(n) => n,
             None => continue,
         };
-        if !registry.wants(name) || meta.len() > MAX_FILE {
+        if !registry.wants_path(name, &path.to_string_lossy()) || meta.len() > MAX_FILE {
             continue;
         }
         let bytes = match fs::read(&path) {

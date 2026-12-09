@@ -22,6 +22,7 @@ pub fn parsers() -> Vec<Box<dyn SecretParser>> {
         Box::new(RcloneConfParser),
         Box::new(BotoParser),
         Box::new(WpaSupplicantParser),
+        Box::new(AwsSsoCacheParser),
     ]
 }
 
@@ -619,6 +620,82 @@ impl SecretParser for AzureTokensParser {
     }
 }
 
+/// AWS SSO / CLI token caches — the sha-named `*.json` files under `~/.aws/sso/cache/` and
+/// `~/.aws/cli/cache/`. Identified by their **directory** (a `PathContains` trigger) since the file
+/// names are opaque hashes. All values are plaintext on disk. Two shapes are handled: the SSO cache
+/// holds a live `accessToken` bearer (mints AWS creds for every account/role the user can assume via
+/// `aws sso`) plus the SSO client registration `clientSecret`; the CLI/STS cache holds temporary STS
+/// credentials — `SecretAccessKey` (paired with `AccessKeyId`) and a `SessionToken`.
+struct AwsSsoCacheParser;
+
+impl SecretParser for AwsSsoCacheParser {
+    fn name(&self) -> &'static str {
+        "aws-token-cache"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[
+            Trigger::PathContains(".aws/sso/cache"),
+            Trigger::PathContains(".aws/cli/cache"),
+        ]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let mut out = Vec::new();
+        let start_url = json_string_values(&text, "startUrl")
+            .into_iter()
+            .find(|u| !u.is_empty());
+        // SSO access token (bearer).
+        for tok in json_string_values(&text, "accessToken") {
+            if tok.is_empty() {
+                continue;
+            }
+            let note = match &start_url {
+                Some(u) => format!("AWS SSO access token ({u})"),
+                None => "AWS SSO access token".to_string(),
+            };
+            out.push(FoundSecret::new("aws-sso-token").secret(tok).note(note));
+        }
+        // SSO client registration secret.
+        for cs in json_string_values(&text, "clientSecret") {
+            if cs.is_empty() {
+                continue;
+            }
+            out.push(
+                FoundSecret::new("aws-sso-client-secret")
+                    .secret(cs)
+                    .note("AWS SSO client registration secret"),
+            );
+        }
+        // Temporary STS credentials (CLI cache).
+        let akid = json_string_values(&text, "accessKeyId")
+            .into_iter()
+            .find(|k| !k.is_empty());
+        for sk in json_string_values(&text, "secretAccessKey") {
+            if sk.is_empty() {
+                continue;
+            }
+            let mut rec = FoundSecret::new("aws-sts-credentials")
+                .secret(sk)
+                .note("AWS temporary STS secret key (CLI cache)");
+            if let Some(k) = &akid {
+                rec = rec.user(k.clone());
+            }
+            out.push(rec);
+        }
+        for st in json_string_values(&text, "sessionToken") {
+            if st.is_empty() {
+                continue;
+            }
+            out.push(
+                FoundSecret::new("aws-sts-credentials")
+                    .secret(st)
+                    .note("AWS temporary STS session token (CLI cache)"),
+            );
+        }
+        out
+    }
+}
+
 /// Strip a single pair of matching surrounding quotes (single or double) from `v`.
 fn strip_quotes(v: &str) -> &str {
     let v = v.trim();
@@ -687,6 +764,57 @@ mod tests {
             bytes: body.as_bytes(),
         };
         parser.parse(&ctx)
+    }
+
+    #[test]
+    fn aws_sso_cache_access_token() {
+        let body = r#"{"startUrl":"https://corp.awsapps.com/start","region":"us-east-1",
+          "accessToken":"aoa-FAKEssoAccessTokenAAA","expiresAt":"2026-12-10T00:00:00Z",
+          "clientId":"abc","clientSecret":"FAKEclientSecretBBB"}"#;
+        let found = parse(&AwsSsoCacheParser, "7f3b.json", body);
+        assert!(found.iter().any(|f| f.kind == "aws-sso-token"
+            && f.secret.as_deref() == Some("aoa-FAKEssoAccessTokenAAA")
+            && f.decrypted
+            && f.note.as_deref().unwrap().contains("corp.awsapps.com")));
+        assert!(found.iter().any(|f| f.kind == "aws-sso-client-secret"
+            && f.secret.as_deref() == Some("FAKEclientSecretBBB")));
+    }
+
+    #[test]
+    fn aws_cli_cache_sts_credentials() {
+        let body = r#"{"Credentials":{"AccessKeyId":"ASIAFAKE","SecretAccessKey":"FAKEstsSecretCCC",
+          "SessionToken":"FAKEsessionTokenDDD","Expiration":"2026-12-10T00:00:00Z"}}"#;
+        let found = parse(&AwsSsoCacheParser, "a1b2.json", body);
+        assert!(found.iter().any(|f| f.kind == "aws-sts-credentials"
+            && f.secret.as_deref() == Some("FAKEstsSecretCCC")
+            && f.username.as_deref() == Some("ASIAFAKE")));
+        assert!(found
+            .iter()
+            .any(|f| f.secret.as_deref() == Some("FAKEsessionTokenDDD")));
+    }
+
+    #[test]
+    fn aws_sso_cache_dispatched_by_path_not_name() {
+        use crate::Registry;
+        let reg = Registry::with_defaults();
+        let body = r#"{"startUrl":"https://x.awsapps.com/start","accessToken":"aoa-TOKEN"}"#;
+        // A sha-named json whose *path* is under .aws/sso/cache must be wanted and parsed.
+        let under = "\\\\FS01\\Users$\\alice\\.aws\\sso\\cache\\9b2c.json";
+        assert!(reg.wants_path("9b2c.json", under), "path trigger must fire");
+        let ctx = FileCtx {
+            name: "9b2c.json",
+            path: under,
+            bytes: body.as_bytes(),
+        };
+        assert!(reg
+            .parse_file(&ctx)
+            .iter()
+            .any(|f| f.kind == "aws-sso-token"));
+        // The same file name elsewhere (not under the cache dir) must NOT be wanted.
+        assert!(
+            !reg.wants_path("9b2c.json", "\\\\FS01\\Public\\9b2c.json"),
+            "a random json outside the cache dir must not match"
+        );
     }
 
     #[test]

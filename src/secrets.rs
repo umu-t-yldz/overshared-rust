@@ -23,7 +23,7 @@ fn scan_one(reg: &Registry, f: &FileEntry, max_file: u64) -> Vec<SecretFinding> 
         return Vec::new();
     }
     let name = base_name(&f.unc_path);
-    if !reg.wants(name) {
+    if !reg.wants_path(name, &f.unc_path) {
         return Vec::new();
     }
     // Prefer bytes captured over the SMB session during a pure-Rust / pass-the-hash crawl (the OS

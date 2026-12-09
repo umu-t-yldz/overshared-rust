@@ -24,10 +24,10 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **226 tests green** (root 88, sm-secrets 95, sm-smb 33, sm-auth 8, integration 2; +1 doctest ignored).
+- **231 tests green** (root 88, sm-secrets 100, sm-smb 33, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
-- 56 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(29)** MSAL (`msal_token_cache.json`) + GitHub CLI (`hosts.yml` oauth_token) token-cache parsers → 56 parsers, live-verified via `secretscan`. Earlier this session: (28) crawl-phase resume (`resume::CrawlCheckpoint`, sibling `<file>.crawl`; persists extracted secrets per host since file content is `#[serde(skip)]`, live-verified on the loopback lab), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption (auto-enables on `SMB2_SHAREFLAG_ENCRYPT_DATA` shares), (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
+- 57 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
+- Last completed chunk: **(30)** Path-aware parser trigger (`Trigger::PathContains` + `Registry::wants_path`) + AWS SSO/CLI token-cache parser (sha-named `*.json` under `.aws/sso|cli/cache`) → 57 parsers, live-verified via `secretscan` (control file outside the cache dir correctly ignored). Earlier this session: (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`, sibling `<file>.crawl`; persists extracted secrets per host since file content is `#[serde(skip)]`, live-verified on the loopback lab), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption (auto-enables on `SMB2_SHAREFLAG_ENCRYPT_DATA` shares), (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
 - **Release binary builds clean** → `target\release\sharemapper.exe` (~3.9 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)

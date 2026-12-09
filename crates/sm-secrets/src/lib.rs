@@ -67,16 +67,32 @@ pub enum Trigger {
     Extension(&'static str),
     /// The name contains this substring, case-insensitive (ASCII).
     NameContains(&'static str),
+    /// The file's path contains this substring, case-insensitive (ASCII), with path separators
+    /// normalized to `/` on both sides. For files identified by their *directory* rather than
+    /// their name — e.g. the sha-named `*.json` under `.aws/sso/cache/`. Write the needle with `/`
+    /// separators (e.g. `".aws/sso/cache"`); it matches regardless of the path's `\`/`/` style.
+    PathContains(&'static str),
 }
 
 impl Trigger {
-    fn matches(&self, name_lower: &str) -> bool {
+    /// `name_lower` is the lowercased base name; `path_lower_slash` is the lowercased full path
+    /// with `\` normalized to `/`. Name-based variants ignore the path; `PathContains` ignores the
+    /// name.
+    fn matches(&self, name_lower: &str, path_lower_slash: &str) -> bool {
         match self {
             Trigger::FileName(n) => name_lower == n.to_ascii_lowercase(),
             Trigger::Extension(e) => name_lower.ends_with(&e.to_ascii_lowercase()),
             Trigger::NameContains(s) => name_lower.contains(&s.to_ascii_lowercase()),
+            Trigger::PathContains(s) => {
+                path_lower_slash.contains(&s.to_ascii_lowercase().replace('\\', "/"))
+            }
         }
     }
+}
+
+/// Lowercase a path and normalize `\` to `/`, for matching [`Trigger::PathContains`].
+fn norm_path(path: &str) -> String {
+    path.to_ascii_lowercase().replace('\\', "/")
 }
 
 /// A file handed to a parser.
@@ -140,19 +156,30 @@ impl Registry {
     }
 
     /// True if any parser is interested in this file name (cheap pre-check before reading bytes).
+    /// Name-only: cannot satisfy a [`Trigger::PathContains`] (use [`Registry::wants_path`] where
+    /// the path is known, e.g. the crawl predicate).
     pub fn wants(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        self.parsers
-            .iter()
-            .any(|p| p.triggers().iter().any(|t| t.matches(&lower)))
+        self.wants_path(name, name)
     }
 
-    /// Run every matching parser over the file.
+    /// Like [`Registry::wants`] but path-aware, so [`Trigger::PathContains`] parsers (files
+    /// identified by directory, e.g. `.aws/sso/cache/*.json`) are matched. `path` is the file's
+    /// full/relative path; separators may be `\` or `/`.
+    pub fn wants_path(&self, name: &str, path: &str) -> bool {
+        let nl = name.to_ascii_lowercase();
+        let pl = norm_path(path);
+        self.parsers
+            .iter()
+            .any(|p| p.triggers().iter().any(|t| t.matches(&nl, &pl)))
+    }
+
+    /// Run every matching parser over the file (name- and path-aware).
     pub fn parse_file(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
-        let lower = ctx.name.to_ascii_lowercase();
+        let nl = ctx.name.to_ascii_lowercase();
+        let pl = norm_path(ctx.path);
         let mut out = Vec::new();
         for p in &self.parsers {
-            if p.triggers().iter().any(|t| t.matches(&lower)) {
+            if p.triggers().iter().any(|t| t.matches(&nl, &pl)) {
                 out.extend(p.parse(ctx));
             }
         }
@@ -202,5 +229,31 @@ mod tests {
         let xml = r#"<User name="a"><Properties userName="CORP\svc" cpassword="AAA"/></User>"#;
         assert_eq!(attr_values(xml, "cpassword"), vec!["AAA"]);
         assert_eq!(attr_values(xml, "userName"), vec!["CORP\\svc"]);
+    }
+
+    #[test]
+    fn path_contains_trigger_matches_dir_regardless_of_separator_and_name() {
+        let t = Trigger::PathContains(".aws/sso/cache");
+        // Backslash path, opaque name: matches (separators normalized, name ignored).
+        assert!(t.matches(
+            "9b2c.json",
+            &norm_path("C:\\Users\\a\\.aws\\sso\\cache\\9b2c.json")
+        ));
+        // Forward-slash path: matches.
+        assert!(t.matches("x.json", &norm_path("/home/a/.aws/sso/cache/x.json")));
+        // Same name elsewhere: no match.
+        assert!(!t.matches("9b2c.json", &norm_path("C:\\tmp\\9b2c.json")));
+        // name_lower is ignored by PathContains (path is what counts).
+        let name_only = Trigger::FileName("groups.xml");
+        assert!(name_only.matches("groups.xml", "groups.xml"));
+    }
+
+    #[test]
+    fn wants_is_name_only_wants_path_adds_path_triggers() {
+        // A parser keyed on a path trigger (AWS SSO cache) is not findable by name alone...
+        let r = Registry::with_defaults();
+        assert!(!r.wants("9b2c.json"));
+        // ...but is once the directory path is supplied.
+        assert!(r.wants_path("9b2c.json", "/home/a/.aws/sso/cache/9b2c.json"));
     }
 }
