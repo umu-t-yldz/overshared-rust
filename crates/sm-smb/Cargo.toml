@@ -22,3 +22,6 @@ getrandom = "0.2"
 sha2 = "0.10"
 aes = "0.8"
 cmac = "0.7"
+# SMB3 encryption (MS-SMB2 3.1.4.3): AES-128-GCM AEAD over the SMB2 TRANSFORM_HEADER. Pure-Rust
+# RustCrypto, no C deps (keeps the windows-gnu build toolchain-light).
+aes-gcm = "0.10"

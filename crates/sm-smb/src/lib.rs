@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod crypt;
 pub mod dcerpc;
 pub mod ntlm;
 pub mod ops;

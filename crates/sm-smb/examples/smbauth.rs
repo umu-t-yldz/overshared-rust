@@ -46,10 +46,28 @@ async fn main() {
         .await
         .expect("connect");
     let neg = conn.negotiate().await.expect("negotiate");
-    eprintln!("negotiated dialect 0x{:04x}", neg.dialect);
+    eprintln!(
+        "negotiated dialect 0x{:04x}, cipher 0x{:04x}",
+        neg.dialect, neg.cipher
+    );
+
+    // Opt into SMB3 encryption with SMB_ENCRYPT=1 (requires a 3.1.1 session that agreed AES-128-GCM).
+    if std::env::var("SMB_ENCRYPT").is_ok() {
+        conn.want_encryption = true;
+    }
 
     match session::authenticate(&mut conn, &cred).await {
-        Ok(()) => println!("AUTH OK session_id=0x{:x}", conn.session_id),
+        Ok(()) => println!(
+            "AUTH OK session_id=0x{:x} protection={}",
+            conn.session_id,
+            if conn.cryptor.is_some() {
+                "ENCRYPTED(AES-128-GCM)"
+            } else if conn.signer.is_some() {
+                "SIGNED"
+            } else {
+                "none"
+            }
+        ),
         Err(e) => {
             eprintln!("AUTH FAIL: {e}");
             std::process::exit(2);

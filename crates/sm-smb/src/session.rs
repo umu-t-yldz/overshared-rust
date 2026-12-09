@@ -131,15 +131,18 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
         return Err(classify(status2));
     }
 
-    // Enable signing for every subsequent request (TREE_CONNECT onward). Modern Windows (Server
-    // 2025 / Win11 24H2) enforces signing on an authenticated, non-guest session even when
-    // RequireSecuritySignature is OFF — an unsigned post-auth request is rejected with
-    // STATUS_ACCESS_DENIED. For 3.1.1 the signing key is derived from the final preauth-integrity
-    // hash (which now includes the final, unsigned session-setup request); for 3.0.x / 2.x the key
-    // comes straight from the session key (empty preauth hash).
-    if server_signs {
-        let preauth = conn.preauth_hash;
-        let ctx: &[u8] = if is_311 { &preauth } else { &[] };
+    // Protect every subsequent request (TREE_CONNECT onward). Encryption, when the caller asked for
+    // it and a 3.1.1 session agreed AES-128-GCM, supersedes signing: the per-message AES-GCM tag
+    // provides integrity, so an encrypted request is not also signed (MS-SMB2 3.1.4.3). Otherwise
+    // sign: modern Windows (Server 2025 / Win11 24H2) enforces signing on an authenticated,
+    // non-guest session even when RequireSecuritySignature is OFF — an unsigned post-auth request is
+    // rejected with STATUS_ACCESS_DENIED. For 3.1.1 the key(s) derive from the final
+    // preauth-integrity hash (which now includes the final, unsigned session-setup request); for
+    // 3.0.x / 2.x the signing key comes straight from the session key (empty preauth hash).
+    let preauth = conn.preauth_hash;
+    let ctx: &[u8] = if is_311 { &preauth } else { &[] };
+    let encrypted = conn.want_encryption && conn.enable_encryption(ctx);
+    if !encrypted && server_signs {
         conn.enable_signing(ctx);
     }
 

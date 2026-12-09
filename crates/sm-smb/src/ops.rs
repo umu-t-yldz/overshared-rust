@@ -30,6 +30,13 @@ pub async fn tree_connect(conn: &mut Connection, unc: &str) -> Result<Tree, Sess
         });
     }
     let resp: TreeConnectResponse = TreeConnectResponse::parse(&msg)?;
+    // A share flagged SMB2_SHAREFLAG_ENCRYPT_DATA requires every subsequent message on this tree to
+    // be encrypted (MS-SMB2 3.2.5.5). Turn on session encryption now so CREATE/READ/IOCTL succeed;
+    // a no-op when encryption is already on or unavailable (not 3.1.1 / no AES-128-GCM agreed).
+    if resp.share_flags & wire::SHAREFLAG_ENCRYPT_DATA != 0 && conn.cryptor.is_none() {
+        let preauth = conn.preauth_hash;
+        conn.enable_encryption(&preauth);
+    }
     Ok(Tree {
         tree_id: h.tree_id,
         share_type: resp.share_type,

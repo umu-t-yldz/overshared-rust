@@ -24,6 +24,8 @@ pub enum SmbError {
     Status(u32),
     #[error("server message failed signature verification")]
     SignatureInvalid,
+    #[error("decrypt: {0}")]
+    Crypt(#[from] crate::crypt::CryptError),
     #[error("protocol: {0}")]
     Protocol(&'static str),
 }
@@ -59,6 +61,17 @@ pub struct Connection {
     /// starting from 64 zero bytes). Only meaningful when 3.1.1 is negotiated; it feeds the
     /// signing-key derivation for the final, signed session-setup leg.
     pub preauth_hash: [u8; 64],
+    /// Cipher the server selected in its NEGOTIATE encryption context (0 until negotiated;
+    /// [`crate::crypt::CIPHER_AES128_GCM`] when GCM was offered and agreed). Gates encryption.
+    pub negotiated_cipher: u16,
+    /// When set, every outgoing message is encrypted (SMB3 TRANSFORM_HEADER) and every response
+    /// decrypted, in place of signing (see [`Connection::enable_encryption`]). `None` (the default)
+    /// leaves the connection unencrypted.
+    pub cryptor: Option<crate::crypt::Cryptor>,
+    /// Caller opt-in: request SMB3 encryption for the session. The authenticator turns it on after
+    /// a successful 3.1.1 login when the server agreed AES-128-GCM, else falls back to signing.
+    /// Set before calling [`crate::session::authenticate`]. Default `false`.
+    pub want_encryption: bool,
 }
 
 impl Connection {
@@ -81,6 +94,9 @@ impl Connection {
             session_key: [0u8; 16],
             signer: None,
             preauth_hash: [0u8; 64],
+            negotiated_cipher: 0,
+            cryptor: None,
+            want_encryption: false,
         })
     }
 
@@ -94,6 +110,26 @@ impl Connection {
             self.dialect,
             preauth_hash,
         ));
+    }
+
+    /// Turn on SMB3 encryption (AES-128-GCM) for every subsequent message, deriving the cipher keys
+    /// from the authenticated session key and the final 3.1.1 preauth-integrity hash. Encryption
+    /// replaces signing (the GCM tag authenticates each message), so a request is encrypted *or*
+    /// signed, never both. Only valid once 3.1.1 is negotiated and the server selected AES-128-GCM;
+    /// returns `false` (a no-op) otherwise, so a caller can fall back to signing. `preauth_hash` is
+    /// the running preauth-integrity hash through the final session-setup request.
+    pub fn enable_encryption(&mut self, preauth_hash: &[u8]) -> bool {
+        if self.dialect != wire::dialect::SMB_3_1_1
+            || self.negotiated_cipher != crate::crypt::CIPHER_AES128_GCM
+        {
+            return false;
+        }
+        self.cryptor = Some(crate::crypt::Cryptor::new_311(
+            &self.session_key,
+            preauth_hash,
+            self.session_id,
+        ));
+        true
     }
 
     /// Fold one raw SMB2 message (header + body, no Direct-TCP frame) into the running SMB 3.1.1
@@ -137,16 +173,23 @@ impl Connection {
         header.encode(&mut w);
         w.bytes(body);
         let mut msg = w.into_vec();
-        // Sign in place when signing is enabled (sets SMB2_FLAGS_SIGNED + the Signature field).
-        if let Some(signer) = &self.signer {
-            signer.sign_in_place(&mut msg);
-        }
+        // Encryption, when enabled, wraps the whole message in a TRANSFORM_HEADER and replaces
+        // signing — the AES-GCM tag authenticates the message (MS-SMB2 3.1.4.3). Otherwise, sign in
+        // place when signing is enabled (sets SMB2_FLAGS_SIGNED + the Signature field).
+        let framed = if let Some(cryptor) = self.cryptor.as_mut() {
+            cryptor.encrypt(&msg)
+        } else {
+            if let Some(signer) = &self.signer {
+                signer.sign_in_place(&mut msg);
+            }
+            msg
+        };
 
-        let n = msg.len() as u32;
+        let n = framed.len() as u32;
         let frame_hdr = [0x00u8, (n >> 16) as u8, (n >> 8) as u8, n as u8];
         tokio::time::timeout(OP_TIMEOUT, async {
             self.stream.write_all(&frame_hdr).await?;
-            self.stream.write_all(&msg).await?;
+            self.stream.write_all(&framed).await?;
             self.stream.flush().await
         })
         .await
@@ -196,6 +239,18 @@ impl Connection {
         .await
         .map_err(|_| SmbError::Protocol("recv timed out"))??;
 
+        // An encrypted session wraps each response in a TRANSFORM_HEADER; decrypt it to the
+        // plaintext SMB2 message. Decryption authenticates via the GCM tag, so no separate signature
+        // check applies to a decrypted message.
+        if crate::crypt::is_transform(&body) {
+            return match &self.cryptor {
+                Some(cryptor) => Ok(cryptor.decrypt(&body)?),
+                None => Err(SmbError::Protocol(
+                    "received an encrypted frame but encryption is not enabled",
+                )),
+            };
+        }
+
         if let Some(signer) = &self.signer {
             if body.len() >= wire::HEADER_LEN {
                 let flags = u32::from_le_bytes([body[16], body[17], body[18], body[19]]);
@@ -224,6 +279,7 @@ impl Connection {
         self.dialect = resp.dialect;
         self.max_read = resp.max_read;
         self.server_security_mode = resp.security_mode;
+        self.negotiated_cipher = resp.cipher;
         self.large_mtu = resp.dialect >= wire::dialect::SMB_2_1_0
             && (resp.capabilities & wire::cap::LARGE_MTU) != 0;
         Ok(resp)

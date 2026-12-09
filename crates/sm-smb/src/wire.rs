@@ -411,7 +411,7 @@ impl NegotiateRequest {
         let ctx_off_field = w.len();
         if offers_311 {
             w.u32(0); // NegotiateContextOffset — patched once the context position is known
-            w.u16(1); // NegotiateContextCount (preauth integrity only)
+            w.u16(2); // NegotiateContextCount: preauth-integrity + encryption
             w.u16(0); // Reserved2
         } else {
             w.u64(0); // ClientStartTime
@@ -428,7 +428,7 @@ impl NegotiateRequest {
                 ctx_off_field,
                 &((HEADER_LEN + ctx_start) as u32).to_le_bytes(),
             );
-            // SMB2_PREAUTH_INTEGRITY_CAPABILITIES (MS-SMB2 2.2.3.1.1), ContextType 0x0001.
+            // Context 1 — SMB2_PREAUTH_INTEGRITY_CAPABILITIES (MS-SMB2 2.2.3.1.1), type 0x0001.
             let salt = &self.preauth_salt;
             let data_len = 2 + 2 + 2 + salt.len(); // HashAlgCount + SaltLength + 1 algo + salt
             w.u16(0x0001); // ContextType
@@ -438,6 +438,15 @@ impl NegotiateRequest {
             w.u16(salt.len() as u16); // SaltLength
             w.u16(0x0001); // HashAlgorithm[0] = SHA-512 (the only defined value)
             w.bytes(salt);
+            // Context 2 — SMB2_ENCRYPTION_CAPABILITIES (MS-SMB2 2.2.3.1.2), type 0x0002. Advertise
+            // AES-128-GCM so the server will encrypt once we turn encryption on. Each context is
+            // 8-byte aligned from the message start.
+            w.align(8);
+            w.u16(0x0002); // ContextType
+            w.u16(2 + 2); // DataLength = CipherCount(2) + one cipher id(2)
+            w.u32(0); // Reserved
+            w.u16(1); // CipherCount
+            w.u16(crate::crypt::CIPHER_AES128_GCM); // AES-128-GCM
         }
     }
 }
@@ -453,6 +462,9 @@ pub struct NegotiateResponse {
     pub max_read: u32,
     pub max_write: u32,
     pub security_buffer: Vec<u8>,
+    /// Cipher the server selected in its SMB2_ENCRYPTION_CAPABILITIES context (0 if none / not
+    /// 3.1.1). [`crate::crypt::CIPHER_AES128_GCM`] when GCM was agreed.
+    pub cipher: u16,
 }
 
 impl NegotiateResponse {
@@ -470,7 +482,7 @@ impl NegotiateResponse {
         }
         let security_mode = r.u16()?;
         let dialect = r.u16()?;
-        let _neg_ctx_count = r.u16()?;
+        let neg_ctx_count = r.u16()? as usize;
         let server_guid = r.array16()?;
         let capabilities = r.u32()?;
         let max_transact = r.u32()?;
@@ -480,7 +492,7 @@ impl NegotiateResponse {
         let _server_start = r.u64()?;
         let sec_off = r.u16()? as usize;
         let sec_len = r.u16()? as usize;
-        let _neg_ctx_off = r.u32()?;
+        let neg_ctx_off = r.u32()? as usize;
         let full = r.full();
         if sec_off
             .checked_add(sec_len)
@@ -489,6 +501,7 @@ impl NegotiateResponse {
             return Err(WireError::OutOfBounds("negotiate security buffer"));
         }
         let security_buffer = full[sec_off..sec_off + sec_len].to_vec();
+        let cipher = parse_negotiate_cipher(full, dialect, neg_ctx_count, neg_ctx_off);
         Ok(NegotiateResponse {
             security_mode,
             dialect,
@@ -498,8 +511,36 @@ impl NegotiateResponse {
             max_read,
             max_write,
             security_buffer,
+            cipher,
         })
     }
+}
+
+/// Scan the NEGOTIATE response's negotiate-context list for the SMB2_ENCRYPTION_CAPABILITIES
+/// context (type 0x0002) and return the single cipher the server selected, or 0 if absent. Each
+/// context is `ContextType(2) + DataLength(2) + Reserved(4) + Data[DataLength]`, 8-byte aligned
+/// from the message start (MS-SMB2 2.2.4). Bounds-checked; malformed input just yields 0.
+fn parse_negotiate_cipher(full: &[u8], dialect: u16, count: usize, mut pos: usize) -> u16 {
+    if dialect != dialect::SMB_3_1_1 || count == 0 || pos < HEADER_LEN {
+        return 0;
+    }
+    for _ in 0..count {
+        if pos + 8 > full.len() {
+            break;
+        }
+        let ctype = u16::from_le_bytes([full[pos], full[pos + 1]]);
+        let dlen = u16::from_le_bytes([full[pos + 2], full[pos + 3]]) as usize;
+        let data = pos + 8;
+        if data + dlen > full.len() {
+            break;
+        }
+        // SMB2_ENCRYPTION_CAPABILITIES: CipherCount(2) then the selected Cipher(2).
+        if ctype == 0x0002 && dlen >= 4 {
+            return u16::from_le_bytes([full[data + 2], full[data + 3]]);
+        }
+        pos = (data + dlen + 7) & !7; // next context, 8-byte aligned
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -620,6 +661,10 @@ impl TreeConnectRequest<'_> {
         w.bytes(self.path_utf16);
     }
 }
+
+/// `SMB2_SHAREFLAG_ENCRYPT_DATA` (MS-SMB2 2.2.10): the share requires every message on its tree to
+/// be encrypted. A client that sees it must turn on SMB3 encryption before further I/O.
+pub const SHAREFLAG_ENCRYPT_DATA: u32 = 0x0000_8000;
 
 /// Parsed TREE_CONNECT response (2.2.10). The tree id is in the SMB2 header.
 #[derive(Debug, Clone)]
@@ -1081,21 +1126,67 @@ mod tests {
         // First and last dialects in the array (array starts at offset 36).
         assert_eq!(u16::from_le_bytes([b[36], b[37]]), dialect::SMB_2_0_2);
         assert_eq!(u16::from_le_bytes([b[44], b[45]]), dialect::SMB_3_1_1);
-        // NegotiateContextCount (offset 32) = 1.
-        assert_eq!(u16::from_le_bytes([b[32], b[33]]), 1);
+        // NegotiateContextCount (offset 32) = 2 (preauth integrity + encryption).
+        assert_eq!(u16::from_le_bytes([b[32], b[33]]), 2);
         // NegotiateContextOffset (offset 28) is absolute from the header start and 8-byte aligned.
         let ctx_off = u32::from_le_bytes([b[28], b[29], b[30], b[31]]) as usize;
         assert_eq!(ctx_off % 8, 0, "negotiate context must be 8-byte aligned");
         let ctx = ctx_off - HEADER_LEN; // offset into the body
-                                        // First (only) context: preauth integrity (0x0001), SHA-512, 32-byte salt.
+                                        // Context 1: preauth integrity (0x0001), SHA-512, 32-byte salt.
         assert_eq!(u16::from_le_bytes([b[ctx], b[ctx + 1]]), 0x0001);
         let data_len = u16::from_le_bytes([b[ctx + 2], b[ctx + 3]]) as usize;
         assert_eq!(data_len, 2 + 2 + 2 + 32);
         assert_eq!(u16::from_le_bytes([b[ctx + 8], b[ctx + 9]]), 1); // HashAlgorithmCount
         assert_eq!(u16::from_le_bytes([b[ctx + 10], b[ctx + 11]]), 32); // SaltLength
         assert_eq!(u16::from_le_bytes([b[ctx + 12], b[ctx + 13]]), 0x0001); // SHA-512
-                                                                            // Whole body = aligned (fixed + dialects) + the 8-byte context header + its data.
-        assert_eq!(b.len(), ctx + 8 + data_len);
+                                                                            // Context 2 starts 8-byte aligned after context 1 (8-byte header + 38-byte data = 46 -> 48).
+        let enc = ((ctx + 8 + data_len) + 7) & !7;
+        assert_eq!(u16::from_le_bytes([b[enc], b[enc + 1]]), 0x0002); // SMB2_ENCRYPTION_CAPABILITIES
+        assert_eq!(u16::from_le_bytes([b[enc + 2], b[enc + 3]]), 4); // DataLength = count + 1 cipher
+        assert_eq!(u16::from_le_bytes([b[enc + 8], b[enc + 9]]), 1); // CipherCount
+        assert_eq!(
+            u16::from_le_bytes([b[enc + 10], b[enc + 11]]),
+            crate::crypt::CIPHER_AES128_GCM
+        );
+        // Whole body = encryption context start + its 8-byte header + 4-byte data.
+        assert_eq!(b.len(), enc + 8 + 4);
+    }
+
+    #[test]
+    fn negotiate_response_parse_reads_selected_cipher() {
+        // A 3.1.1 response carrying an SMB2_ENCRYPTION_CAPABILITIES context must surface the cipher.
+        let mut w = Writer::new();
+        let mut hdr = Header::request(Command::Negotiate, 1);
+        hdr.flags = flags::SERVER_TO_REDIR;
+        hdr.encode(&mut w);
+        let body_start = w.len(); // 64
+        w.u16(65); // StructureSize
+        w.u16(security_mode::SIGNING_ENABLED);
+        w.u16(dialect::SMB_3_1_1);
+        w.u16(1); // NegotiateContextCount = 1
+        w.bytes(&[0x11; 16]); // ServerGuid
+        w.u32(0); // Capabilities
+        w.u32(0x0010_0000); // MaxTransact
+        w.u32(0x0010_0000); // MaxRead
+        w.u32(0x0010_0000); // MaxWrite
+        w.u64(0); // SystemTime
+        w.u64(0); // ServerStartTime
+        w.u16(0); // SecurityBufferOffset (none)
+        w.u16(0); // SecurityBufferLength
+                  // NegotiateContextOffset: 8-byte aligned, after the fixed 64-byte body.
+        let ctx_abs = body_start + 64;
+        w.u32(ctx_abs as u32);
+        assert_eq!(w.len(), ctx_abs); // fixed body is exactly 64 bytes, already 8-aligned
+                                      // One SMB2_ENCRYPTION_CAPABILITIES context selecting AES-128-GCM.
+        w.u16(0x0002); // ContextType
+        w.u16(4); // DataLength
+        w.u32(0); // Reserved
+        w.u16(1); // CipherCount
+        w.u16(crate::crypt::CIPHER_AES128_GCM);
+
+        let resp = NegotiateResponse::parse(&w.into_vec()).unwrap();
+        assert_eq!(resp.dialect, dialect::SMB_3_1_1);
+        assert_eq!(resp.cipher, crate::crypt::CIPHER_AES128_GCM);
     }
 
     #[test]

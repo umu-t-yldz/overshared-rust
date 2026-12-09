@@ -9,8 +9,8 @@ flag excessive-privilege / high-risk exposures, and produce a self-contained int
 > DPAPI decryption, post-scan insights, an interactive HTML dashboard, modern CSV + JSON output,
 > and a legacy PowerHuntShares-compatible export are all implemented and verified against a live
 > Windows Server 2025 — including the pure-Rust backend authenticating (NTLMv2 + **pass-the-hash**),
-> negotiating **SMB 3.1.1**, and signing against a **signing-required** host. See the roadmap for
-> what remains.
+> negotiating **SMB 3.1.1**, signing against a **signing-required** host, and **AES-128-GCM
+> encrypting** (auto-engaging on encrypt-required shares). See the roadmap for what remains.
 
 ## Pipeline
 
@@ -28,7 +28,7 @@ from the credentials given:
 
 | Selected when | Backend | Notes |
 |---|---|---|
-| explicit creds (`-p`/`--nt-hash`) or `--pure` | `pure-rust` | In-house async SMB2/3 (MS-SMB2): NEGOTIATE up to **SMB 3.1.1** (large-MTU + preauth-integrity negotiate context) → NTLMv2 / **pass-the-hash** session-setup → TREE_CONNECT → DCERPC `srvsvc` `NetrShareEnum` + level-502 share DACLs → CREATE/QUERY_DIRECTORY/READ. **SMB2/3 signing** (HMAC-SHA256 / AES-128-CMAC, SP800-108 KDF) is auto-enabled on authenticated sessions and **server responses are verified**, so it works against **signing-*required*** hosts (3.1.1 preauth-integrity hash) as well as the Server 2025 enabled-not-required default. No C deps. **Verified vs real Server 2025 (dialect 0x0311, NTLMv2 + pass-the-hash).** |
+| explicit creds (`-p`/`--nt-hash`) or `--pure` | `pure-rust` | In-house async SMB2/3 (MS-SMB2): NEGOTIATE up to **SMB 3.1.1** (large-MTU + preauth-integrity negotiate context) → NTLMv2 / **pass-the-hash** session-setup → TREE_CONNECT → DCERPC `srvsvc` `NetrShareEnum` + level-502 share DACLs → CREATE/QUERY_DIRECTORY/READ. **SMB2/3 signing** (HMAC-SHA256 / AES-128-CMAC, SP800-108 KDF) is auto-enabled on authenticated sessions and **server responses are verified**, so it works against **signing-*required*** hosts (3.1.1 preauth-integrity hash) as well as the Server 2025 enabled-not-required default. **SMB3 encryption** (AES-128-GCM over the TRANSFORM_HEADER) is supported too and auto-engages when a share is flagged encrypt-required. No C deps. **Verified vs real Server 2025 (dialect 0x0311, NTLMv2 + pass-the-hash, signed + encrypted enum).** |
 | Windows, caller's context | `windows-native` | `NetShareEnum` (502) + DACL/SID resolution using the current security context. **Verified.** |
 | `--features smb` (Linux) | `libsmbclient` | via `pavao`; names today, ACLs a follow-up |
 
@@ -211,6 +211,7 @@ from synthetic data with
 - [x] Connection-rate throttle (`--rate-limit`, dep-free token bucket) + enumeration-phase resume checkpoint (`--resume`, NDJSON; skips already-enumerated hosts on a re-run, live-verified)
 - [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped); live-path migration + crawl-phase resume (checkpoint extracted secrets per host) still pending
 - [x] SMB 3.1.1 negotiate contexts (preauth-integrity hash) → signing against signing-*required* servers (DC prerequisite); live-verified vs Server 2025 (SecurityMode=0x3)
+- [x] SMB3 encryption (AES-128-GCM over the TRANSFORM_HEADER; 3.1.1 cipher-key KDF; server-cipher negotiate context) — auto-engages on shares flagged `SMB2_SHAREFLAG_ENCRYPT_DATA`; live-verified vs Server 2025 (full encrypted DCERPC share/ACL enum + transparent encrypt-required-share crawl)
 - [ ] SPNEGO/Kerberos (needs a KDC / domain to verify — next after Stage B domain promotion)
 - [x] DPAPI auto-wiring *into the scan* (`--dpapi-sid`): harvest master-key files during crawl, parse SID from their `Protect\<SID>` path, post-process encrypted RDP/PSCredential (hex) + NuGet (base64) findings through the `Resolver` → plaintext inline (runs automatically when a credential is supplied; live-smoke-verified)
 - [ ] DPAPI domain backup key (MS-BKRP) for master keys no user credential can unseal; libsmbclient ACLs
