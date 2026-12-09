@@ -5,10 +5,12 @@ SMB shares and their ACLs, crawl readable shares, recover credentials from the f
 flag excessive-privilege / high-risk exposures, and produce a self-contained interactive report.
 
 > **Status: broad working core.** Discovery, SMB share + ACL enumeration (two backends),
-> recursive crawling, a 46-parser secret-extraction engine with known-key crypto and offline
+> recursive crawling, a 52-parser secret-extraction engine with known-key crypto and offline
 > DPAPI decryption, post-scan insights, an interactive HTML dashboard, modern CSV + JSON output,
 > and a legacy PowerHuntShares-compatible export are all implemented and verified against a live
-> Windows server. See the roadmap for what remains.
+> Windows Server 2025 — including the pure-Rust backend authenticating (NTLMv2 + **pass-the-hash**),
+> negotiating **SMB 3.1.1**, and signing against a **signing-required** host. See the roadmap for
+> what remains.
 
 ## Pipeline
 
@@ -26,13 +28,13 @@ from the credentials given:
 
 | Selected when | Backend | Notes |
 |---|---|---|
-| explicit creds (`-p`/`--nt-hash`) or `--pure` | `pure-rust` | In-house async SMB2/3 (MS-SMB2): NEGOTIATE (large-MTU) → NTLMv2 / **pass-the-hash** session-setup → TREE_CONNECT → DCERPC `srvsvc` `NetrShareEnum` + level-502 share DACLs → CREATE/QUERY_DIRECTORY/READ. Optional **SMB2/3 message signing** (HMAC-SHA256 / AES-CMAC, `enable_signing()`). No C deps. **Verified vs real Windows.** |
+| explicit creds (`-p`/`--nt-hash`) or `--pure` | `pure-rust` | In-house async SMB2/3 (MS-SMB2): NEGOTIATE up to **SMB 3.1.1** (large-MTU + preauth-integrity negotiate context) → NTLMv2 / **pass-the-hash** session-setup → TREE_CONNECT → DCERPC `srvsvc` `NetrShareEnum` + level-502 share DACLs → CREATE/QUERY_DIRECTORY/READ. **SMB2/3 signing** (HMAC-SHA256 / AES-128-CMAC, SP800-108 KDF) is auto-enabled on authenticated sessions and **server responses are verified**, so it works against **signing-*required*** hosts (3.1.1 preauth-integrity hash) as well as the Server 2025 enabled-not-required default. No C deps. **Verified vs real Server 2025 (dialect 0x0311, NTLMv2 + pass-the-hash).** |
 | Windows, caller's context | `windows-native` | `NetShareEnum` (502) + DACL/SID resolution using the current security context. **Verified.** |
 | `--features smb` (Linux) | `libsmbclient` | via `pavao`; names today, ACLs a follow-up |
 
 ## Secret extraction
 
-Crawled files are run through `sm-secrets` (a `SecretParser` + `Registry` framework). **49 parsers**:
+Crawled files are run through `sm-secrets` (a `SecretParser` + `Registry` framework). **52 parsers**:
 GPP `cpassword`, `web.config`, unattend/sysprep, `.netrc`, RDP, PowerShell history, KeePass, SNMP,
 SSH private keys, PuTTY `.ppk`, git-credentials, `.npmrc`, `.pypirc`, AWS/s3cmd credentials, `.env`,
 kubeconfig, Docker config, Azure tokens, `my.cnf`, `.pgpass`, `wp-config.php`, Tomcat users,
@@ -45,7 +47,9 @@ Unix `/etc/shadow` hashes, gcloud ADC / GCP service-account keys, OpenVPN `.ovpn
 (`.tfstate`), PowerShell `Export-Clixml` PSCredential (`.clixml`), Chrome/Edge `Local State`
 (`os_crypt.encrypted_key` — the DPAPI-sealed browser master key), HashiCorp `.vault-token`,
 `rclone.conf` (reversible "obscure" passwords + S3 / OAuth credentials), `.boto` (GCS/AWS keys),
-and `wpa_supplicant.conf` (Wi-Fi PSK).
+`wpa_supplicant.conf` (Wi-Fi PSK), **PKCS#12/PFX bundles** (`.pfx`/`.p12` — certificate + private
+key, DER-validated), **Java keystores** (`.jks`/`.jceks`/`cacerts` — magic-identified, `changeit`
+default hint), and **OLE DB Data Link** (`.udl`) connection strings.
 
 Known-key / reversible crypto is decoded in place (verified against published or per-spec vectors):
 
@@ -186,27 +190,28 @@ from synthetic data with
 | `sharemapper` (root) | CLI, pipeline, model, analysis, crawl, insights, fingerprint, report (CSV/HTML/JSON/compat) |
 | `crates/sm-auth` | Credential model (password / NT-hash / Kerberos), zeroizing secrets, lockout guard |
 | `crates/sm-smb` | Pure-Rust SMB2/3 client: wire, transport, NTLM, session, **signing** (`sign`), DCERPC, srvsvc, SD/ACL parsing, ops, `client::{enumerate_host, crawl_host}` |
-| `crates/sm-secrets` | Secret-parser framework, 49 parsers, known-key crypto, offline DPAPI (`dpapi`) |
+| `crates/sm-secrets` | Secret-parser framework, 52 parsers, known-key crypto, offline DPAPI (`dpapi`) |
 
 ## Roadmap to parity (and beyond)
 
 - [x] Pure-Rust SMB2/3 backend: auth (password + pass-the-hash), share enum, DACLs, dir listing, READ, large-MTU
 - [x] Windows-native backend (oracle / fast path)
 - [x] Recursive crawl + interesting-file detection; **offline `--local-path`**
-- [x] Secret engine (47 parsers) + GPP/Cisco/WinSCP/VNC/rclone/base64 decode
+- [x] Secret engine (52 parsers) + GPP/Cisco/WinSCP/VNC/rclone/base64 decode
 - [x] Insights (13 rollups incl. heuristic share fingerprints [role: web/db/backup/source/…] + data-exposure [files+bytes on flagged shares] + host-exposure peer-comparison [worst hosts] + replicated-exposed-shares across hosts + folder-groups [cluster shares by identical file-listing fingerprint] + file-age histograms [modified/created]) + interactive dashboard (exposure-by-trustee + data-exposed card + 5 tabs); CSV + `results.json`; `--compat phs` legacy export — **Phase-4 analytics complete**
 - [x] Exposure cross-reference findings: credential-exposure, writable-executable (binary-planting), and high-value-data (broad-readable backup/db/source/mail/VM share) — all HighRisk
 - [x] Heuristic asset fingerprinting (`fingerprint::classify_share` — share role from name + file listing; 9 roles, explainable point score)
 - [x] Multi-fragment DCERPC reassembly (large share lists)
 - [x] Wire `client::crawl_host` into the binary's `--pure` path — crawl/read over the SMB session as the remote identity; in-session bytes feed the secret engine with no OS `fs::read` (pass-the-hash secret recovery). Routing/mapping/content unit-tested + `--pure` routing smoke-verified; live remote crawl e2e still needs test creds
 - [x] >64 KiB DCERPC pipe-READ continuation (drain `STATUS_BUFFER_OVERFLOW` so large share lists aren't truncated)
-- [x] SMB2/3 message signing (HMAC-SHA256 / AES-CMAC + SP800-108 key KDF; AES-CMAC verified vs RFC 4493; opt-in `enable_signing()`)
+- [x] SMB2/3 message signing (HMAC-SHA256 / AES-CMAC + SP800-108 key KDF; AES-CMAC verified vs RFC 4493), auto-enabled in the live path + **server-response signature verification**
 - [x] Offline DPAPI decryption (master-key files + protected blobs, password / pass-the-hash; cross-impl verified) + `Resolver` that harvests master-key files and auto-unseals blobs by GUID (`dpapi --protect-dir`, live-verified)
 - [x] ShareGraph force-directed relationship graph (deterministic layout, dep-free static SVG)
 - [x] Prioritised remediation-guidance section (recommended action per risk category, severity-ordered)
 - [x] Connection-rate throttle (`--rate-limit`, dep-free token bucket) + enumeration-phase resume checkpoint (`--resume`, NDJSON; skips already-enumerated hosts on a re-run, live-verified)
 - [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped); live-path migration + crawl-phase resume (checkpoint extracted secrets per host) still pending
-- [ ] SPNEGO/Kerberos; enable signing in the live path (session-setup auto-negotiation + 3.1.1 preauth)
+- [x] SMB 3.1.1 negotiate contexts (preauth-integrity hash) → signing against signing-*required* servers (DC prerequisite); live-verified vs Server 2025 (SecurityMode=0x3)
+- [ ] SPNEGO/Kerberos (needs a KDC / domain to verify — next after Stage B domain promotion)
 - [x] DPAPI auto-wiring *into the scan* (`--dpapi-sid`): harvest master-key files during crawl, parse SID from their `Protect\<SID>` path, post-process encrypted RDP/PSCredential (hex) + NuGet (base64) findings through the `Resolver` → plaintext inline (runs automatically when a credential is supplied; live-smoke-verified)
 - [ ] DPAPI domain backup key (MS-BKRP) for master keys no user credential can unseal; libsmbclient ACLs
 - [ ] CI matrix + release binaries (Windows-gnu + Linux)
