@@ -10,6 +10,7 @@ use crate::{attr_values, crypto, FileCtx, FoundSecret, SecretParser, Trigger};
 mod apps;
 mod cloud;
 mod keys;
+mod keystores;
 
 /// Every built-in parser.
 pub fn all() -> Vec<Box<dyn SecretParser>> {
@@ -28,6 +29,7 @@ pub fn all() -> Vec<Box<dyn SecretParser>> {
     v.extend(keys::parsers());
     v.extend(cloud::parsers());
     v.extend(apps::parsers());
+    v.extend(keystores::parsers());
     v
 }
 
