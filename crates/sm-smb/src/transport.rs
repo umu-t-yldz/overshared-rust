@@ -22,6 +22,8 @@ pub enum SmbError {
     ConnectTimeout,
     #[error("server returned error status 0x{0:08x}")]
     Status(u32),
+    #[error("server message failed signature verification")]
+    SignatureInvalid,
     #[error("protocol: {0}")]
     Protocol(&'static str),
 }
@@ -173,8 +175,14 @@ impl Connection {
     }
 
     /// Receive one framed SMB2 message (header + body).
+    ///
+    /// When signing is active, a response the server marked `SMB2_FLAGS_SIGNED` is verified against
+    /// the session's signing key; a bad signature is rejected (`SignatureInvalid`). This both
+    /// detects tampering / a MITM downgrade and independently confirms our key derivation on the
+    /// receive side. Unsigned messages (NEGOTIATE, the session-setup legs before signing is on, and
+    /// any response the server legitimately leaves unsigned) are passed through untouched.
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
-        tokio::time::timeout(OP_TIMEOUT, async {
+        let body = tokio::time::timeout(OP_TIMEOUT, async {
             let mut fh = [0u8; 4];
             self.stream.read_exact(&mut fh).await?;
             let len = ((fh[1] as usize) << 16) | ((fh[2] as usize) << 8) | fh[3] as usize;
@@ -186,7 +194,17 @@ impl Connection {
             Ok::<Vec<u8>, SmbError>(body)
         })
         .await
-        .map_err(|_| SmbError::Protocol("recv timed out"))?
+        .map_err(|_| SmbError::Protocol("recv timed out"))??;
+
+        if let Some(signer) = &self.signer {
+            if body.len() >= wire::HEADER_LEN {
+                let flags = u32::from_le_bytes([body[16], body[17], body[18], body[19]]);
+                if flags & wire::flags::SIGNED != 0 && !signer.verify(&body) {
+                    return Err(SmbError::SignatureInvalid);
+                }
+            }
+        }
+        Ok(body)
     }
 
     /// Perform the SMB2 NEGOTIATE exchange and record the agreed dialect / limits.
