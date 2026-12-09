@@ -24,10 +24,10 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **217 tests green** (root 84, sm-secrets 90, sm-smb 33, sm-auth 8, integration 2; +1 doctest ignored).
+- **219 tests green** (root 84, sm-secrets 92, sm-smb 33, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
-- 52 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(26)** SMB3 encryption (AES-128-GCM over the TRANSFORM_HEADER; 3.1.1 cipher keys; auto-enables on `SMB2_SHAREFLAG_ENCRYPT_DATA` shares) — live-verified vs Server 2025. Earlier this session: (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
+- 54 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
+- Last completed chunk: **(27)** Firefox/Thunderbird `logins.json` + Terraform Cloud `credentials.tfrc.json` parsers. Earlier this session: (26) SMB3 AES-128-GCM encryption (auto-enables on `SMB2_SHAREFLAG_ENCRYPT_DATA` shares), (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
 - **Release binary builds clean** → `target\release\sharemapper.exe` (~3.9 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)

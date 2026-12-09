@@ -25,6 +25,8 @@ pub fn all() -> Vec<Box<dyn SecretParser>> {
         Box::new(SnmpParser),
         Box::new(ChromeLocalStateParser),
         Box::new(VaultTokenParser),
+        Box::new(FirefoxLoginsParser),
+        Box::new(TerraformCloudCredsParser),
     ];
     v.extend(keys::parsers());
     v.extend(cloud::parsers());
@@ -388,6 +390,32 @@ fn json_string_value(text: &str, key: &str) -> Option<String> {
     Some(rest[..close].to_string())
 }
 
+/// Like [`json_string_value`] but collects *every* occurrence of the key's quoted scalar value, in
+/// document order (for JSON holding a list of objects that each repeat the key). Same limitation:
+/// no escaped-quote handling (the values it targets — base64 blobs, tokens — never contain `"`).
+fn json_all_string_values(text: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(&needle) {
+        let after = from + rel + needle.len();
+        let rest = &text[after..];
+        if let Some(colon) = rest.find(':') {
+            let r2 = &rest[colon + 1..];
+            if let Some(open) = r2.find('"') {
+                let r3 = &r2[open + 1..];
+                if let Some(close) = r3.find('"') {
+                    out.push(r3[..close].to_string());
+                    from = after + colon + 1 + open + 1 + close + 1;
+                    continue;
+                }
+            }
+        }
+        from = after;
+    }
+    out
+}
+
 /// Chromium "Local State" (`Local State`, no extension — Chrome/Edge/Brave): `os_crypt.encrypted_key`
 /// is the browser's master key for saved passwords and cookies, stored as base64 of the ASCII tag
 /// `DPAPI` followed by a DPAPI blob. Reported as the inner blob (hex, encrypted) so offline DPAPI
@@ -451,6 +479,75 @@ impl SecretParser for VaultTokenParser {
     }
 }
 
+/// Firefox / Thunderbird saved logins (`logins.json`): each entry's `encryptedUsername` and
+/// `encryptedPassword` are base64 of NSS ciphertext (3DES-CBC / AES) under the profile's `key4.db`
+/// master key (optionally guarded by a master password). Reported `encrypted`, paired with the
+/// site, so the operator knows to grab `key4.db` and crack/decrypt offline.
+struct FirefoxLoginsParser;
+
+impl SecretParser for FirefoxLoginsParser {
+    fn name(&self) -> &'static str {
+        "firefox-login"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("logins.json")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        let hosts = json_all_string_values(&text, "hostname");
+        let users = json_all_string_values(&text, "encryptedUsername");
+        let passes = json_all_string_values(&text, "encryptedPassword");
+        let mut out = Vec::new();
+        for (i, pw) in passes.iter().enumerate() {
+            if pw.is_empty() {
+                continue;
+            }
+            let host = hosts.get(i).map(|h| format!(" @ {h}")).unwrap_or_default();
+            let mut rec = FoundSecret::new("firefox-login")
+                .secret(pw.clone())
+                .encrypted()
+                .note(format!(
+                    "{}{host} — Firefox/NSS; needs key4.db (+ master password)",
+                    ctx.name
+                ));
+            if let Some(u) = users.get(i) {
+                rec = rec.user(u.clone());
+            }
+            out.push(rec);
+        }
+        out
+    }
+}
+
+/// Terraform / OpenTofu CLI credentials (`credentials.tfrc.json`, usually under `~/.terraform.d/`):
+/// a plaintext API token per host — `{"credentials":{"app.terraform.io":{"token":"…"}}}`. A live
+/// Terraform Cloud / Enterprise token, stored in the clear.
+struct TerraformCloudCredsParser;
+
+impl SecretParser for TerraformCloudCredsParser {
+    fn name(&self) -> &'static str {
+        "terraform-cloud-token"
+    }
+    fn triggers(&self) -> &'static [Trigger] {
+        &[Trigger::FileName("credentials.tfrc.json")]
+    }
+    fn parse(&self, ctx: &FileCtx) -> Vec<FoundSecret> {
+        let text = ctx.text();
+        json_all_string_values(&text, "token")
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                FoundSecret::new("terraform-cloud-token")
+                    .secret(t)
+                    .note(format!(
+                        "{} (Terraform Cloud/Enterprise API token)",
+                        ctx.name
+                    ))
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +560,32 @@ mod tests {
             bytes: body.as_bytes(),
         };
         Registry::with_defaults().parse_file(&ctx)
+    }
+
+    #[test]
+    fn firefox_logins_flagged_encrypted_with_site() {
+        let json = r#"{"nextId":3,"logins":[
+          {"id":1,"hostname":"https://portal.corp","encryptedUsername":"BASE64USER==","encryptedPassword":"BASE64PASS=="},
+          {"id":2,"hostname":"https://mail.corp","encryptedUsername":"U2==","encryptedPassword":"P2=="}
+        ]}"#;
+        let found = run("logins.json", json);
+        assert_eq!(found.len(), 2);
+        assert!(found
+            .iter()
+            .all(|f| f.kind == "firefox-login" && !f.decrypted));
+        assert_eq!(found[0].username.as_deref(), Some("BASE64USER=="));
+        assert_eq!(found[0].secret.as_deref(), Some("BASE64PASS=="));
+        assert!(found[0].note.as_deref().unwrap().contains("portal.corp"));
+    }
+
+    #[test]
+    fn terraform_cloud_token_plaintext() {
+        let json = r#"{"credentials":{"app.terraform.io":{"token":"xxxx.atlasv1.ZZZZ"}}}"#;
+        let found = run("credentials.tfrc.json", json);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "terraform-cloud-token");
+        assert_eq!(found[0].secret.as_deref(), Some("xxxx.atlasv1.ZZZZ"));
+        assert!(found[0].decrypted, "a .tfrc token is plaintext");
     }
 
     #[test]
