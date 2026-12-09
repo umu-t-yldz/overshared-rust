@@ -11,7 +11,7 @@ use sharemapper::cli::Cli;
 use sharemapper::crawl;
 use sharemapper::discovery;
 use sharemapper::dpapi_resolve;
-use sharemapper::model::{Computer, RiskLevel, ScanResults, Share};
+use sharemapper::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
 use sharemapper::ratelimit::RateLimiter;
 use sharemapper::report;
 use sharemapper::resume;
@@ -35,28 +35,22 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("building thread pool")?;
 
-    // Stages 1â€“3b: gather computers, shares, and crawled files â€” offline from a local path, or
-    // over SMB (discovery â†’ reachability â†’ enumerate â†’ crawl).
-    let (computers, shares, files) = match cli.local_path.clone() {
+    // Stages 1â€“3c: gather computers, shares, crawled files, and the secrets extracted from them â€”
+    // offline from a local path, or over SMB (discovery â†’ reachability â†’ enumerate â†’ crawl â†’
+    // extract). Secret extraction happens inside the gather step so the crawl checkpoint can
+    // persist each host's recovered secrets (the in-session file bytes are never serialized).
+    let (computers, shares, files, mut secrets) = match cli.local_path.clone() {
         Some(lp) => gather_local(&cli, &pool, &lp),
         None => gather_smb(&cli, &pool)?,
     };
-
-    // 3c. Scan crawled files for secrets/credentials.
-    let mut secrets = if cli.no_secrets || files.is_empty() {
-        Vec::new()
-    } else {
-        let secrets = pool.install(|| {
-            sharemapper::secrets::scan_files(&files, sharemapper::secrets::DEFAULT_MAX_SECRET_FILE)
-        });
+    if !secrets.is_empty() {
         let n_plain = secrets.iter().filter(|s| s.decrypted).count();
         info!(
             "recovered {} secret(s) ({} plaintext) from crawled files",
             secrets.len(),
             n_plain
         );
-        secrets
-    };
+    }
 
     // 3d. DPAPI auto-resolution: harvest crawled master-key files + a supplied credential to
     // decrypt DPAPI-encrypted findings (RDP / PSCredential blobs) in place. No-op without a
@@ -219,7 +213,8 @@ fn gather_local(
 ) -> (
     Vec<Computer>,
     Vec<Share>,
-    Vec<sharemapper::model::FileEntry>,
+    Vec<FileEntry>,
+    Vec<SecretFinding>,
 ) {
     let share_name = lp
         .file_name()
@@ -251,7 +246,25 @@ fn gather_local(
         lp.display(),
         files.len()
     );
-    (vec![computer], vec![share], files)
+    let secrets = scan_for_secrets(cli, pool, &files);
+    (vec![computer], vec![share], files, secrets)
+}
+
+/// Extract secrets from a set of crawled files (bounded reads), honoring `--no-secrets`. Runs on
+/// the configured rayon pool. The single place secret extraction is invoked, so every gather path
+/// (local, OS-UNC crawl, pure-Rust per-host crawl) parses identically.
+fn scan_for_secrets(
+    cli: &Cli,
+    pool: &rayon::ThreadPool,
+    files: &[FileEntry],
+) -> Vec<SecretFinding> {
+    if cli.no_secrets || files.is_empty() {
+        Vec::new()
+    } else {
+        pool.install(|| {
+            sharemapper::secrets::scan_files(files, sharemapper::secrets::DEFAULT_MAX_SECRET_FILE)
+        })
+    }
 }
 
 /// SMB gather: AD/host discovery â†’ TCP/445 reachability â†’ share+ACL enumeration â†’ crawl.
@@ -285,13 +298,15 @@ fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
         .collect()
 }
 
+#[allow(clippy::type_complexity)]
 fn gather_smb(
     cli: &Cli,
     pool: &rayon::ThreadPool,
 ) -> anyhow::Result<(
     Vec<Computer>,
     Vec<Share>,
-    Vec<sharemapper::model::FileEntry>,
+    Vec<FileEntry>,
+    Vec<SecretFinding>,
 )> {
     // 1. Build the target computer list.
     let mut computers: Vec<Computer> = if cli.target.is_some() || cli.host_file.is_some() {
@@ -365,6 +380,24 @@ fn gather_smb(
         );
     }
 
+    // Crawl-phase checkpoint (sibling `<--resume>.crawl` file): per-host crawled files + the
+    // secrets extracted from them, so a resumed scan skips re-crawling a completed host while still
+    // reporting its secrets. Scoped to the pure-Rust crawl path (below).
+    let crawl_ckpt = match cli.resume.as_deref() {
+        Some(path) => {
+            let cp = resume::crawl_path(path);
+            resume::CrawlCheckpoint::open(&cp)
+                .with_context(|| format!("opening crawl resume checkpoint {}", cp.display()))?
+        }
+        None => resume::CrawlCheckpoint::disabled(),
+    };
+    if crawl_ckpt.cached_count() > 0 {
+        info!(
+            "resume: {} host(s) already crawled, skipping crawl + secret extraction",
+            crawl_ckpt.cached_count()
+        );
+    }
+
     let shares: Vec<Share> = pool.install(|| {
         reachable
             .par_iter()
@@ -390,9 +423,10 @@ fn gather_smb(
     });
     info!("enumerated {} share(s)", shares.len());
 
-    // 3b. Crawl readable shares for files / interesting files.
-    let files = if cli.no_crawl {
-        Vec::new()
+    // 3b/3c. Crawl readable shares for files / interesting files, then extract secrets. On the
+    // pure-Rust path, both happen per host so the crawl checkpoint can persist each host's results.
+    let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = if cli.no_crawl {
+        (Vec::new(), Vec::new())
     } else {
         let mut ccfg = crawl::CrawlConfig {
             max_depth: cli.max_depth,
@@ -404,9 +438,10 @@ fn gather_smb(
         }
         let matcher = build_matcher(cli);
 
-        let files: Vec<_> = match &pure_crawl_cred {
+        let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = match &pure_crawl_cred {
             // Pure-Rust / pass-the-hash: walk and read each host's shares over the authenticated
-            // SMB session (as the remote identity), reading secret-candidate files in-session.
+            // SMB session (as the remote identity), reading secret-candidate files in-session, then
+            // extract secrets from that host's bytes immediately so they can be checkpointed.
             Some(cred) => {
                 use std::collections::BTreeMap;
                 let mut by_host: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -420,29 +455,51 @@ fn gather_smb(
                     .into_iter()
                     .map(|(h, n)| (h.to_string(), n))
                     .collect();
-                pool.install(|| {
+                let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = pool.install(|| {
                     groups
                         .par_iter()
-                        .flat_map(|(host, names)| {
+                        .map(|(host, names)| {
+                            // Crawled in a previous run: reuse stored files + secrets, no connect.
+                            if let Some(cached) = crawl_ckpt.cached(host) {
+                                return cached;
+                            }
                             limiter.acquire();
                             match smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher) {
-                                Ok(f) => f,
+                                Ok(f) => {
+                                    let s = scan_for_secrets(cli, pool, &f);
+                                    crawl_ckpt.record(host, &f, &s);
+                                    (f, s)
+                                }
+                                // A failed host is not recorded, so a resume retries it.
                                 Err(e) => {
                                     warn!("{host}: crawl: {e}");
-                                    Vec::new()
+                                    (Vec::new(), Vec::new())
                                 }
                             }
                         })
                         .collect()
-                })
+                });
+                let mut files = Vec::new();
+                let mut secrets = Vec::new();
+                for (f, s) in per_host {
+                    files.extend(f);
+                    secrets.extend(s);
+                }
+                (files, secrets)
             }
-            // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer.
-            None => pool.install(|| {
-                shares
-                    .par_iter()
-                    .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
-                    .collect()
-            }),
+            // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer,
+            // then extract secrets by reading from the UNC path on demand (no crawl checkpoint —
+            // the live filesystem is re-read on resume, unlike the pure path's in-session bytes).
+            None => {
+                let files: Vec<FileEntry> = pool.install(|| {
+                    shares
+                        .par_iter()
+                        .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
+                        .collect()
+                });
+                let secrets = scan_for_secrets(cli, pool, &files);
+                (files, secrets)
+            }
         };
         let n_interesting = files.iter().filter(|f| f.interesting).count();
         info!(
@@ -450,8 +507,8 @@ fn gather_smb(
             files.len(),
             n_interesting
         );
-        files
+        (files, secrets)
     };
 
-    Ok((computers, shares, files))
+    Ok((computers, shares, files, secrets))
 }

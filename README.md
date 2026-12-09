@@ -154,8 +154,10 @@ Crawl: `--no-crawl`, `--max-depth`, `--max-files`, `--no-secrets`, `--crawl-admi
 `--interesting-ext`, `--interesting-name`.
 Analysis/output: `--extra-trustees`, `--no-port-filter`, `--threads`, `--timeout-ms`,
 `--rate-limit <conn/sec>` (throttle new SMB connections; 0 = unlimited),
-`--resume <file>` (checkpoint enumerated hosts to an NDJSON file; a re-run skips hosts already
-enumerated — resumes an interrupted large scan without re-authenticating to every host),
+`--resume <file>` (checkpoint progress to NDJSON so a re-run resumes an interrupted large scan: the
+enumeration phase is cached in `<file>` and, on the pure-Rust crawl path, the crawl + recovered
+secrets are cached in a sibling `<file>.crawl` — a fully-cached host is replayed with no
+re-authentication, and its secrets survive even though file content is never serialized),
 `--compat phs`, `--fail-on <none|read|write|high>` (exit 2 for CI gating), `-o/--output`.
 See `sharemapper --help`.
 
@@ -210,8 +212,8 @@ from synthetic data with
 - [x] Offline DPAPI decryption (master-key files + protected blobs, password / pass-the-hash; cross-impl verified) + `Resolver` that harvests master-key files and auto-unseals blobs by GUID (`dpapi --protect-dir`, live-verified)
 - [x] ShareGraph force-directed relationship graph (deterministic layout, dep-free static SVG)
 - [x] Prioritised remediation-guidance section (recommended action per risk category, severity-ordered)
-- [x] Connection-rate throttle (`--rate-limit`, dep-free token bucket) + enumeration-phase resume checkpoint (`--resume`, NDJSON; skips already-enumerated hosts on a re-run, live-verified)
-- [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped); live-path migration + crawl-phase resume (checkpoint extracted secrets per host) still pending
+- [x] Connection-rate throttle (`--rate-limit`, dep-free token bucket) + **enumeration- and crawl-phase resume** (`--resume`, NDJSON; a re-run skips already-enumerated hosts and, on the pure-Rust path, already-crawled hosts — replaying their files + recovered secrets without re-auth; live-verified)
+- [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped) and **crawl-phase resume is done** (extracted-secrets-per-host checkpoint); only the live-path rayon→tokio migration remains, deferred as optional polish
 - [x] SMB 3.1.1 negotiate contexts (preauth-integrity hash) → signing against signing-*required* servers (DC prerequisite); live-verified vs Server 2025 (SecurityMode=0x3)
 - [x] SMB3 encryption (AES-128-GCM over the TRANSFORM_HEADER; 3.1.1 cipher-key KDF; server-cipher negotiate context) — auto-engages on shares flagged `SMB2_SHAREFLAG_ENCRYPT_DATA`; live-verified vs Server 2025 (full encrypted DCERPC share/ACL enum + transparent encrypt-required-share crawl)
 - [ ] SPNEGO/Kerberos (needs a KDC / domain to verify — next after Stage B domain promotion)
