@@ -5,7 +5,7 @@ from DC promotion, or a lost session), read this file top to bottom before doing
 the single source of truth for *where the project is right now* and *what to do next*. Update it
 whenever state changes materially.
 
-**As of:** 2026-12-09
+**As of:** 2026-12-11 — **Stage B promotion is ARMED but not yet run** (see "Stage B" + "RESUME HERE").
 **Working dir:** `C:\Users\Administrator\Documents\shareMapper\rust` (the Rust tool; the parent
 `shareMapper\` also holds the original PowerShell `Scripts/` — **not** part of the Rust project).
 
@@ -116,16 +116,43 @@ NOT required (toggleable).
   ~one fragment of shares); fixed by draining the pipe until a `PFC_LAST` fragment
   (`dcerpc::message_complete`). Re-verified: all 509 shares enumerate.
 
-**Stage B (NOT DONE — reboots the box → kills the session):** promote to `lab.local` single-node
-forest for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.** Before running
-dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapshot.
+**Stage B (ARMED, reboots the box → kills the session):** promote to `lab.local` single-node forest
+for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.**
+- **Promotion script is ready:** `C:\ShareMapperLab\_build\stageB.ps1` (idempotent — exits if already
+  a DC). It installs AD-DS, then `Install-ADDSForest -DomainName lab.local -DomainNetbiosName LAB
+  -InstallDns` and **auto-reboots**. DSRM password = the lab password, read at runtime from
+  `LAB-CREDENTIALS.txt` (never hardcoded). Prereqs before running it: GitHub pushed (done) **and the
+  user has taken a fresh VMware snapshot** (the step that gates the reboot).
+- **What promotion changes:** the box becomes a DC (`DomainRole` 4→5). The **Stage A local accounts
+  are removed** (a DC has no local SAM) — `smlab_user1/svc/pth/admin` vanish; the former local
+  `Administrator` becomes `LAB\Administrator` (same password). The share *folders* under
+  `C:\ShareMapperLab` survive but their local-SID ACLs are orphaned, so Stage B rebuilds the lab with
+  **domain** principals.
+- **Post-reboot (do these in the new session):**
+  1. Read this file. Verify the DC: `Get-ADDomain`, `Get-ADForest`, `(Get-CimInstance
+     Win32_ComputerSystem).DomainRole` = 5, and DNS resolves `lab.local`.
+  2. Rebuild the lab with domain principals: create a domain test user (e.g. `LAB\smlab_dom`) with the
+     lab password + a couple of shares whose ACLs grant domain groups (Domain Users / a custom group),
+     so there are domain-SID ACLs to enumerate. (Write `_build\stageB_lab.ps1` for this.)
+  3. **Test with EXISTING code first (no new build needed):**
+     - LDAP discovery: `sharemapper --dc 192.168.30.141 --domain lab.local -u LAB\smlab_dom -p <pw>`
+       (exercises `discovery::ldap::discover_computers`).
+     - Pure-Rust enum against the DC (DCs REQUIRE signing — supported since chunk 23):
+       `sharemapper --pure --target 192.168.30.141 -u LAB\smlab_dom -p <pw>` (and `--nt-hash` PtH).
+  4. **Then BUILD the domain-only features** (these are NOT implemented yet; Stage B is the env to
+     build + verify them): Kerberos/SPNEGO auth (GSS/ASN.1 + KDC), LDAP hardening (paged search, OS/UAC
+     filters, LDAPS), MS-BKRP domain backup-key DPAPI. See PROGRESS.md "Next".
+  - **Credentials caveat:** the new session must run as a domain admin to do steps 2–4. If the Claude
+    session does not persist as `LAB\Administrator` across the reboot, the user may need to log in /
+    relaunch it elevated. `LAB\Administrator`'s password is whatever the local Administrator's was.
 
 ## Git / GitHub
 
 - **git:** `C:\Program Files\Git\cmd\git.exe`. Local repo INITIALIZED in `rust/`, branch `main`.
   Identity is neutral (`ShareMapper Dev <sharemapper-dev@localhost>`) to avoid committing the user's
   private email. `core.autocrlf=false`.
-  - Commits: `c2e6da7` (initial, 203 tests) → … → `2a51976` (chunk 26, SMB3 encryption) → **this update**.
+  - Commits: `c2e6da7` (initial, 203 tests) → … → `2a51976` (chunk 26) → `2a3a10b` (28, crawl resume)
+    → `2394286` (29, MSAL/gh) → `c69a30d` (30, path-trigger/AWS) → **this update** (Stage B armed).
 - **GitHub remote: WIRED & PUSHED (2026-12-09).** Private repo **`umu-t-yldz/sharemapper-rust`**
   (`origin`, root = `rust/` only; the parent `Scripts/` / NetSPI PowerShell is NOT in it). `main`
   tracks `origin/main`. `gh` is already authenticated (classic PAT, `repo` scope, account
@@ -152,7 +179,9 @@ dcpromo, make sure GitHub is pushed and the user has taken a fresh VMware snapsh
    rejected with STATUS_INVALID_PARAMETER even on a required server, but an *unsigned* final leg is
    accepted; so we send it unsigned, fold it into the preauth hash, and sign from TREE_CONNECT on
    with the 3.1.1 key. Also handles interim STATUS_PENDING async responses (`recv_final`).
-4. **Stage B:** promote to `lab.local` (reboot — come back to this file), then test Kerberos / LDAP
-   discovery (`--dc`/`--domain`) / MS-BKRP. **DCs require signing — now supported.** Push to GitHub
-   (step 2) AND take a VM snapshot (see `SNAPSHOT-DEFENDER.md`) BEFORE this reboot.
+4. **Stage B (ARMED):** run `C:\ShareMapperLab\_build\stageB.ps1` to promote to `lab.local` — it
+   **auto-reboots and kills this session**. Prereqs: GitHub pushed (done) + the user has taken a fresh
+   VM snapshot (see `SNAPSHOT-DEFENDER.md`). After reboot, come back here and follow the Stage B
+   "Post-reboot" checklist above (verify DC → rebuild domain lab → test LDAP/pure-NTLM with existing
+   code → build Kerberos/LDAP-hardening/MS-BKRP).
 5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
