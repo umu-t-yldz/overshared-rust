@@ -18,6 +18,9 @@ pub struct Ace {
     pub sid: String,
     pub mask: u32,
     pub allow: bool,
+    /// Resolved principal name (`DOMAIN\name`), filled in later by an LSAT lookup for domain SIDs
+    /// the static well-known table can't name. `None` until resolved (or if resolution failed).
+    pub name: Option<String>,
 }
 
 const SE_DACL_PRESENT: u16 = 0x0004;
@@ -76,6 +79,7 @@ pub fn parse_dacl(sd: &[u8]) -> Result<Vec<Ace>, SdError> {
                 sid,
                 mask,
                 allow: ace_type == ACE_ALLOWED,
+                name: None,
             });
         }
         if ace_size == 0 {

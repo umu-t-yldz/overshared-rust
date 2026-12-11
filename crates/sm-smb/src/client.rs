@@ -62,8 +62,48 @@ pub async fn enumerate_host(
     }
 
     cli.close(&mut conn).await;
+
+    // Resolve the domain SIDs the static well-known table can't name (custom principals,
+    // RID >= 1000) to DOMAIN\name via one batched LSAT lookup over the same IPC$ tree. Best-effort:
+    // a non-DC host, a denied policy open, or any LSAT failure just leaves those ACEs as raw SIDs.
+    if want_acls {
+        resolve_acl_names(&mut conn, tree.tree_id, &mut out).await;
+    }
+
     let _ = ops::tree_disconnect(&mut conn, tree.tree_id).await;
     Ok(out)
+}
+
+/// Fill in `Ace::name` for every ACE whose SID is a non-well-known domain principal, using one
+/// `LsarLookupSids` batch. Silently leaves SIDs unresolved on any error.
+async fn resolve_acl_names(
+    conn: &mut Connection,
+    ipc_tree_id: u32,
+    shares: &mut [EnumeratedShare],
+) {
+    let mut unknown: Vec<String> = Vec::new();
+    for sh in shares.iter() {
+        for a in &sh.acls {
+            if crate::sd::well_known_name(&a.sid).is_none() && !unknown.contains(&a.sid) {
+                unknown.push(a.sid.clone());
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return;
+    }
+    let Ok(map) = crate::lsarpc::resolve_sids(conn, ipc_tree_id, &unknown).await else {
+        return;
+    };
+    for sh in shares.iter_mut() {
+        for a in &mut sh.acls {
+            if a.name.is_none() {
+                if let Some(n) = map.get(&a.sid) {
+                    a.name = Some(n.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A file or directory discovered while crawling a share over the SMB session.

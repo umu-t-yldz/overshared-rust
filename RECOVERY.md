@@ -27,10 +27,10 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **234 tests green** (root 88, sm-secrets 100, sm-smb 36, sm-auth 8, integration 2; +1 doctest ignored).
+- **241 tests green** (root 89, sm-secrets 100, sm-smb 42, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 57 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(31)** well-known domain SID→name resolution — `sm-smb::sd::well_known_name` now resolves `S-1-5-21-<domain>-<RID>` for RIDs 500–527 (Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; `domain guests` added to `EXCESSIVE_TRUSTEES` so 514 stays flagged after resolving to a name (detection parity verified byte-identical). **Live-verified vs the DC.** Earlier this session: **Stage B promotion** (box → `lab.local` DC; pure-Rust backend enumerates the DC's 11 shares live), (30) path-aware parser trigger + AWS SSO/CLI token caches → 57 parsers, (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption, (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
+- Last completed chunk: **(32)** LSAT SID→name over `\lsarpc` (`sm-smb::lsarpc`: `LsarOpenPolicy2`+`LsarLookupSids`+`LsarClose`, hand-rolled NDR, no new deps) — resolves custom domain principals (RID ≥1000) to `DOMAIN\name` in share ACLs via one batched per-host lookup (`client::resolve_acl_names` → `Ace::name` → `map_share`). **Live-verified vs the DC: `S-1-5-21-…-1126` → `LAB\smlab_dom_users`, zero raw SIDs, risk output unchanged.** Before it: **(31)** well-known domain RID→name resolution — `sm-smb::sd::well_known_name` now resolves `S-1-5-21-<domain>-<RID>` for RIDs 500–527 (Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; `domain guests` added to `EXCESSIVE_TRUSTEES` so 514 stays flagged after resolving to a name (detection parity verified byte-identical). **Live-verified vs the DC.** Earlier this session: **Stage B promotion** (box → `lab.local` DC; pure-Rust backend enumerates the DC's 11 shares live), (30) path-aware parser trigger + AWS SSO/CLI token caches → 57 parsers, (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption, (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
 - **Release binary builds clean** → `target\release\sharemapper.exe` (~3.8 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)
@@ -139,14 +139,14 @@ NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the re
     -u LAB\smlab_da -p <pw>` → 11 shares (6 lab + SYSVOL/NETLOGON + ADMIN$/C$/IPC$), 38 crawled /
     14 interesting, 8 secrets, 16 findings. The whole pure stack (NTLMv2, SMB signing, DCERPC
     level-502 ACLs, crawl, secret extraction) runs unchanged against a hardened DC. ✓
-  - **Domain SIDs now resolve** (chunk 31): `Domain Users` prints by name; the custom
-    `smlab_dom_users` (RID 1126) stays a raw SID (needs LSAT).
+  - **Every ACL SID now resolves to a name** (chunks 31 + 32): well-known RIDs statically
+    (`Domain Users`), custom principals via live LSAT (`LAB\smlab_dom_users`) — zero raw SIDs.
   - **LDAP discovery FAILS against the modern DC** (gap): `--dc 192.168.30.141 --domain lab.local`
     → `strongerAuthRequired` — Server 2025 rejects an unsigned simple bind on 389. Needs LDAPS
     (636/TLS) or a sign/seal bind. **This is the next build** (see RESUME HERE).
-- **Remaining domain features to BUILD** (Stage B is the env to build + verify them): **LSAT**
-  SID→name over `\lsarpc` (`LsarLookupSids2`) for custom principals; **LDAP hardened bind**
-  (LDAPS / sign+seal); **Kerberos/SPNEGO** (KDC now available); **MS-BKRP** domain backup-key DPAPI.
+- **Remaining domain features to BUILD** (Stage B is the env to build + verify them): **LDAP
+  hardened bind** (LDAPS / sign+seal — the `--dc`/`--domain` discovery gap); **Kerberos/SPNEGO**
+  (KDC now available); **MS-BKRP** domain backup-key DPAPI. (LSAT SID resolution is DONE, chunk 32.)
   See PROGRESS.md "Next".
 
 ## Git / GitHub
@@ -186,12 +186,10 @@ NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the re
    lab is built (`smlab_dom`/`smlab_da`, both on the lab password) and the pure-Rust backend is
    live-verified against the DC.
 5. **BUILD next (domain features, in order):**
-   a. **LSAT SID→name over DCERPC** — resolve custom domain principals (RID ≥ 1000, e.g.
-      `smlab_dom_users`, currently a raw SID) to `DOMAIN\name` via `\lsarpc` `LsarOpenPolicy2` +
-      `LsarLookupSids2` (MS-LSAT), reusing the existing DCERPC/NDR stack. Live-verifiable now against
-      the DC (`--pure --target 192.168.30.141 -u LAB\smlab_da`).
-   b. **LDAP hardened bind** — fix `--dc`/`--domain` discovery: do LDAPS (636) or a sign/seal bind
-      (a plain 389 simple bind is rejected `strongerAuthRequired`, verified live).
-   c. **Kerberos/SPNEGO** (KDC now available) and **MS-BKRP** domain backup-key DPAPI.
+   a. **LDAP hardened bind** — fix `--dc`/`--domain` discovery: do LDAPS (636) or a sign/seal bind
+      (a plain 389 simple bind is rejected `strongerAuthRequired`, verified live). This is the one
+      live-exposed gap left in the *existing* code paths.
+   b. **Kerberos/SPNEGO** (KDC now available) and **MS-BKRP** domain backup-key DPAPI.
+   (Done: LSAT SID→name resolution, chunk 32 — `sm-smb::lsarpc`, live-verified.)
    (Test any new domain code with `smlab_da` / `smlab_dom`; password in `LAB-CREDENTIALS.txt`.)
 6. Continue the roadmap "Next (in order)" list in PROGRESS.md.

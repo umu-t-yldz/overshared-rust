@@ -10,6 +10,7 @@
 pub mod client;
 pub mod crypt;
 pub mod dcerpc;
+pub mod lsarpc;
 pub mod ntlm;
 pub mod ops;
 pub mod sd;

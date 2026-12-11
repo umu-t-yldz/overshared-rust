@@ -141,8 +141,10 @@ fn map_share(host: &str, s: EnumeratedShare) -> Share {
             share_name: s.name.clone(),
             share_path: None,
             share_remark: remark.clone(),
-            identity: well_known_name(&a.sid)
-                .map(|n| n.to_string())
+            identity: a
+                .name
+                .clone()
+                .or_else(|| well_known_name(&a.sid).map(|n| n.to_string()))
                 .unwrap_or_else(|| a.sid.clone()),
             permissions: mask_to_right(a.mask).to_string(),
             access_type: if a.allow {
@@ -177,11 +179,13 @@ mod tests {
                     sid: "S-1-1-0".to_string(),
                     mask: 0x001F_01FF,
                     allow: true,
+                    name: None,
                 }, // Everyone / Full
                 Ace {
                     sid: "S-1-5-21-1-2-3-1234".to_string(),
                     mask: 0x0012_00A9,
                     allow: false,
+                    name: None,
                 }, // deny Read
             ],
         };
@@ -200,6 +204,24 @@ mod tests {
         assert_eq!(a1.identity, "S-1-5-21-1-2-3-1234"); // unknown SID kept as string
         assert_eq!(a1.permissions, "Read");
         assert_eq!(a1.access_type, AccessType::Deny);
+    }
+
+    #[test]
+    fn lsat_resolved_name_wins_over_raw_sid() {
+        let es = EnumeratedShare {
+            name: "Finance".to_string(),
+            share_type: 0,
+            remark: String::new(),
+            acls: vec![Ace {
+                sid: "S-1-5-21-702416465-2486622974-2972522756-1126".to_string(),
+                mask: 0x0012_00A9,
+                allow: true,
+                name: Some("LAB\\smlab_dom_users".to_string()),
+            }],
+        };
+        let share = map_share("DC01", es);
+        // A custom domain principal that LSAT resolved shows the name, not the raw SID.
+        assert_eq!(share.acls[0].identity, "LAB\\smlab_dom_users");
     }
 
     #[test]
