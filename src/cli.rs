@@ -24,6 +24,16 @@ pub struct Cli {
     #[arg(long)]
     pub base_dn: Option<String>,
 
+    /// Use LDAPS (TLS on port 636) for discovery. Required against a modern DC, which rejects an
+    /// unsigned simple bind on 389 (`strongerAuthRequired`).
+    #[arg(long, default_value_t = false)]
+    pub ldaps: bool,
+
+    /// Accept an untrusted/self-signed LDAPS server certificate (lab / internal-CA DCs). Only
+    /// meaningful with `--ldaps`.
+    #[arg(long, default_value_t = false)]
+    pub ldap_insecure: bool,
+
     /// Username for LDAP/SMB authentication.
     #[arg(long, short = 'u')]
     pub username: Option<String>,

@@ -19,10 +19,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-# LDAP over plaintext/389 for AD computer discovery. TLS/LDAPS is added later behind a
-# feature so the default build stays free of C/crypto build dependencies (compiles on
-# windows-gnu without a C toolchain).
-ldap3 = { version = "0.11", default-features = false, features = ["sync"] }
+# LDAP(S) for AD computer discovery. The `tls` feature pulls native-tls, which on Windows uses
+# SChannel (pure-winapi `schannel` crate — no C toolchain needed on windows-gnu); `--ldaps` needs
+# it because a modern DC rejects an unsigned simple bind on 389.
+ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -319,6 +319,10 @@ fn gather_smb(
             cli.base_dn.as_deref(),
             cli.username.as_deref(),
             cli.password.as_deref(),
+            discovery::ldap::LdapTls {
+                ldaps: cli.ldaps,
+                insecure: cli.ldap_insecure,
+            },
         )
         .context("AD computer discovery")?
     } else {

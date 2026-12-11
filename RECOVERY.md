@@ -27,10 +27,10 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **241 tests green** (root 89, sm-secrets 100, sm-smb 42, sm-auth 8, integration 2; +1 doctest ignored).
+- **243 tests green** (root 91, sm-secrets 100, sm-smb 42, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 57 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(32)** LSAT SID→name over `\lsarpc` (`sm-smb::lsarpc`: `LsarOpenPolicy2`+`LsarLookupSids`+`LsarClose`, hand-rolled NDR, no new deps) — resolves custom domain principals (RID ≥1000) to `DOMAIN\name` in share ACLs via one batched per-host lookup (`client::resolve_acl_names` → `Ace::name` → `map_share`). **Live-verified vs the DC: `S-1-5-21-…-1126` → `LAB\smlab_dom_users`, zero raw SIDs, risk output unchanged.** Before it: **(31)** well-known domain RID→name resolution — `sm-smb::sd::well_known_name` now resolves `S-1-5-21-<domain>-<RID>` for RIDs 500–527 (Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; `domain guests` added to `EXCESSIVE_TRUSTEES` so 514 stays flagged after resolving to a name (detection parity verified byte-identical). **Live-verified vs the DC.** Earlier this session: **Stage B promotion** (box → `lab.local` DC; pure-Rust backend enumerates the DC's 11 shares live), (30) path-aware parser trigger + AWS SSO/CLI token caches → 57 parsers, (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption, (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
+- Last completed chunk: **(33)** LDAP hardened bind — `--ldaps`/`--ldap-insecure` (LDAPS/636 via `ldap3`'s `tls` feature = native-tls/schannel; builds on windows-gnu, no C dep). Credentialed `--dc`/`--domain` discovery against a modern DC now works over TLS (plaintext 389 is refused `strongerAuthRequired`). Live-verified end-to-end (discover→enumerate) vs the DC. Before it: **(32)** LSAT SID→name over `\lsarpc` (`sm-smb::lsarpc`: `LsarOpenPolicy2`+`LsarLookupSids`+`LsarClose`, hand-rolled NDR, no new deps) — resolves custom domain principals (RID ≥1000) to `DOMAIN\name` in share ACLs via one batched per-host lookup (`client::resolve_acl_names` → `Ace::name` → `map_share`). **Live-verified vs the DC: `S-1-5-21-…-1126` → `LAB\smlab_dom_users`, zero raw SIDs, risk output unchanged.** Before it: **(31)** well-known domain RID→name resolution — `sm-smb::sd::well_known_name` now resolves `S-1-5-21-<domain>-<RID>` for RIDs 500–527 (Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; `domain guests` added to `EXCESSIVE_TRUSTEES` so 514 stays flagged after resolving to a name (detection parity verified byte-identical). **Live-verified vs the DC.** Earlier this session: **Stage B promotion** (box → `lab.local` DC; pure-Rust backend enumerates the DC's 11 shares live), (30) path-aware parser trigger + AWS SSO/CLI token caches → 57 parsers, (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption, (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
 - **Release binary builds clean** → `target\release\sharemapper.exe` (~3.8 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)
@@ -133,7 +133,16 @@ NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the re
 - **Domain lab built:** `C:\ShareMapperLab\_build\stageB_lab.ps1` (idempotent) adds `smlab_dom`
   (regular domain user, `smlab_dom_users` group) + `smlab_da` (Domain Admin), both on the existing
   lab password, and grants domain-group ACLs: `LAB\smlab_dom_users` Read on `Finance$`,
-  `LAB\Domain Users` Change on `Public` (so there are domain SIDs to enumerate/resolve).
+  `LAB\Domain Users` Change on `Public` (so there are domain SIDs to enumerate/resolve). It **also
+  provisions the LDAPS cert** (see next bullet).
+- **LDAPS cert (lab infra — a snapshot restore to before 2026-12-11 loses it):** a fresh AD install
+  has no AD CS, so the DC can't do LDAPS until given a Server-Auth cert. `stageB_lab.ps1` creates a
+  self-signed cert (FriendlyName `ShareMapper Lab LDAPS`, CN = the DC FQDN) in `LocalMachine\My` and
+  restarts NTDS. **Critical detail:** it MUST use the legacy `Microsoft RSA SChannel Cryptographic
+  Provider` (KeySpec=KeyExchange) — a default CNG key is NOT selected by Schannel (event 36886 "No
+  suitable default server credential", DS event 1220). If `--ldaps` ever fails the TLS handshake,
+  re-run `stageB_lab.ps1` (it re-creates the cert if missing) or check the cert is present + NTDS
+  was restarted.
 - **Existing code live-verified vs the DC (2026-12-11):**
   - **Pure-Rust NTLMv2 + mandatory signing WORKS against the DC:** `--pure --target 192.168.30.141
     -u LAB\smlab_da -p <pw>` → 11 shares (6 lab + SYSVOL/NETLOGON + ADMIN$/C$/IPC$), 38 crawled /
@@ -141,13 +150,13 @@ NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the re
     level-502 ACLs, crawl, secret extraction) runs unchanged against a hardened DC. ✓
   - **Every ACL SID now resolves to a name** (chunks 31 + 32): well-known RIDs statically
     (`Domain Users`), custom principals via live LSAT (`LAB\smlab_dom_users`) — zero raw SIDs.
-  - **LDAP discovery FAILS against the modern DC** (gap): `--dc 192.168.30.141 --domain lab.local`
-    → `strongerAuthRequired` — Server 2025 rejects an unsigned simple bind on 389. Needs LDAPS
-    (636/TLS) or a sign/seal bind. **This is the next build** (see RESUME HERE).
-- **Remaining domain features to BUILD** (Stage B is the env to build + verify them): **LDAP
-  hardened bind** (LDAPS / sign+seal — the `--dc`/`--domain` discovery gap); **Kerberos/SPNEGO**
-  (KDC now available); **MS-BKRP** domain backup-key DPAPI. (LSAT SID resolution is DONE, chunk 32.)
-  See PROGRESS.md "Next".
+  - **LDAP discovery over LDAPS works** (chunk 33): plaintext `--dc 192.168.30.141 --domain
+    lab.local` is refused (`strongerAuthRequired`), but `--dc 192.168.30.141 --domain lab.local
+    --ldaps --ldap-insecure -u LAB\smlab_da -p <pw>` discovers the DC → enumerates it end-to-end.
+    **LDAPS requires the lab's self-signed cert on the DC** (see the LDAPS-cert note below).
+- **Remaining domain features to BUILD** (Stage B is the env to build + verify them):
+  **Kerberos/SPNEGO** (KDC available) and **MS-BKRP** domain backup-key DPAPI. (DONE: LSAT SID
+  resolution — chunk 32; LDAPS hardened discovery bind — chunk 33.) See PROGRESS.md "Next".
 
 ## Git / GitHub
 
@@ -186,10 +195,14 @@ NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the re
    lab is built (`smlab_dom`/`smlab_da`, both on the lab password) and the pure-Rust backend is
    live-verified against the DC.
 5. **BUILD next (domain features, in order):**
-   a. **LDAP hardened bind** — fix `--dc`/`--domain` discovery: do LDAPS (636) or a sign/seal bind
-      (a plain 389 simple bind is rejected `strongerAuthRequired`, verified live). This is the one
-      live-exposed gap left in the *existing* code paths.
-   b. **Kerberos/SPNEGO** (KDC now available) and **MS-BKRP** domain backup-key DPAPI.
-   (Done: LSAT SID→name resolution, chunk 32 — `sm-smb::lsarpc`, live-verified.)
+   a. **MS-BKRP domain backup-key DPAPI** — pure-Rust DCERPC over `\protected_storage` (BackuprKey,
+      `BACKUPKEY_RETRIEVE_BACKUP_KEY_GUID`) to retrieve the domain DPAPI backup key, then decrypt any
+      user's DPAPI master keys domain-wide. Reuses the LSAT/DCERPC stack (chunk 32 pattern), no new
+      deps, fully verifiable here with `smlab_da` (Domain Admin). *(Pending a user go-ahead — see the
+      AskUserQuestion answer that picked the next build; if resuming cold, this was the recommended
+      item.)*
+   b. **Kerberos/SPNEGO** (KDC available) — the larger foundational one (ASN.1 + crypto); also the
+      route to GSSAPI sign+seal LDAP over 389 and Kerberos SMB.
+   (DONE: LSAT SID→name resolution — chunk 32; LDAPS hardened discovery — chunk 33. Both live-verified.)
    (Test any new domain code with `smlab_da` / `smlab_dom`; password in `LAB-CREDENTIALS.txt`.)
 6. Continue the roadmap "Next (in order)" list in PROGRESS.md.

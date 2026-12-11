@@ -11,10 +11,10 @@ flag excessive-privilege / high-risk exposures, and produce a self-contained int
 > Windows Server 2025 — including the pure-Rust backend authenticating (NTLMv2 + **pass-the-hash**),
 > negotiating **SMB 3.1.1**, signing against a **signing-required** host, and **AES-128-GCM
 > encrypting** (auto-engaging on encrypt-required shares). The pure-Rust backend is also
-> **verified against a real `lab.local` domain controller** — enumerating the DC's shares with
-> mandatory signing and resolving **every** ACL SID to a name (well-known RIDs statically, custom
-> domain principals via a live MS-LSAT `LsarLookupSids` lookup over `\lsarpc`). See the roadmap for
-> what remains (a hardened LDAP bind, Kerberos, MS-BKRP).
+> **verified against a real `lab.local` domain controller** — discovering domain computers over
+> **LDAPS**, enumerating the DC's shares with mandatory signing, and resolving **every** ACL SID to
+> a name (well-known RIDs statically, custom domain principals via a live MS-LSAT `LsarLookupSids`
+> lookup over `\lsarpc`). See the roadmap for what remains (Kerberos, MS-BKRP).
 
 ## Pipeline
 
@@ -135,8 +135,12 @@ The `smb` feature (libsmbclient) is not buildable on Windows — build it on Lin
 ## Usage
 
 ```sh
-# AD discovery over LDAP/389, current context
+# AD discovery over LDAP/389 (anonymous/current context)
 sharemapper --dc 10.0.0.1 --domain demo.local -o out/
+
+# AD discovery over LDAPS against a modern DC (needs TLS; it rejects unsigned 389 binds)
+sharemapper --dc 10.0.0.1 --domain demo.local --ldaps -u 'DEMO\svc' -p 'Passw0rd!' -o out/
+#   add --ldap-insecure if the DC's LDAPS cert is self-signed / from an internal CA
 
 # Remote auth with the pure-Rust backend: password or pass-the-hash
 sharemapper --target fileserver01 -u 'DEMO\svc' -p 'Passw0rd!' -o out/
@@ -155,7 +159,9 @@ sharemapper --target fs01 -u user -p pass --compat phs -o out/
 
 ### Flags
 
-Discovery: `--dc`, `--domain`, `--base-dn`, `--target`, `--host-file`, `--local-path`.
+Discovery: `--dc`, `--domain`, `--base-dn`, `--target`, `--host-file`, `--local-path`,
+`--ldaps` (LDAPS/636 — required against a modern DC that refuses unsigned 389 binds),
+`--ldap-insecure` (accept a self-signed/internal-CA LDAPS cert).
 Auth: `-u/--username`, `-p/--password`, `--password-file`, `--nt-hash`, `--pure`,
 `--dpapi-sid` (account SID for auto-decrypting DPAPI secrets when a master-key file is crawled).
 Crawl: `--no-crawl`, `--max-depth`, `--max-files`, `--no-secrets`, `--crawl-admin`,
@@ -231,7 +237,7 @@ from synthetic data with
 - [x] **Stage B: pure-Rust backend verified against a real `lab.local` DC** — NTLMv2 + mandatory signing enumerates the DC's 11 shares, crawls, and recovers 8 secrets / 16 findings against a Windows2025-mode domain controller
 - [x] Well-known domain SID→name resolution (`S-1-5-21-…-RID`, RIDs 500–527 → Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); live-verified vs the DC
 - [x] LSAT SID→name resolution over `\lsarpc` (`LsarOpenPolicy2` + `LsarLookupSids`) — custom domain principals (RID ≥ 1000) resolve to `DOMAIN\name` via one batched lookup per host; hand-rolled NDR, no new deps; live-verified vs the DC (`LAB\smlab_dom_users`, zero raw SIDs)
-- [ ] LDAP hardened bind (LDAPS 636 / sign+seal) — a plain 389 simple bind is rejected by a modern DC (`strongerAuthRequired`, verified live); required for `--dc`/`--domain` discovery
+- [x] LDAP hardened bind — `--ldaps` (LDAPS/636, native-tls) + `--ldap-insecure` for self-signed/internal-CA certs; a plain 389 simple bind is rejected by a modern DC (`strongerAuthRequired`). Live-verified end-to-end (discover → enumerate) vs the `lab.local` DC. (Kerberos/GSSAPI sign+seal over 389 still future work.)
 - [ ] SPNEGO/Kerberos (KDC now available on the `lab.local` DC to verify against)
 - [x] DPAPI auto-wiring *into the scan* (`--dpapi-sid`): harvest master-key files during crawl, parse SID from their `Protect\<SID>` path, post-process encrypted RDP/PSCredential (hex) + NuGet (base64) findings through the `Resolver` → plaintext inline (runs automatically when a credential is supplied; live-smoke-verified)
 - [ ] DPAPI domain backup key (MS-BKRP) for master keys no user credential can unseal; libsmbclient ACLs
