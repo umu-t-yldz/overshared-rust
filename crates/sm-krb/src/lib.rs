@@ -4,6 +4,7 @@
 //! the etypes a modern AD KDC uses). Later layers (ASN.1 DER, AS-REQ/TGS-REQ, AP-REQ + SPNEGO,
 //! and SMB/LDAP wire-up) build on it. No C/crypto build dependencies.
 
+pub mod asn1;
 pub mod crypto;
 
 pub use crypto::{Etype, Key, KrbCryptoError};
