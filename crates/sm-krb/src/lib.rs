@@ -8,6 +8,7 @@ pub mod asn1;
 pub mod client;
 pub mod crypto;
 pub mod messages;
+pub mod spnego;
 pub mod tgs;
 pub mod time;
 
