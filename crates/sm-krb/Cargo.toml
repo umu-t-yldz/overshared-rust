@@ -1,0 +1,18 @@
+[package]
+name = "sm-krb"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Kerberos v5 (RFC 4120) client crypto + protocol for AD authentication"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+thiserror = "1"
+# Kerberos AES etypes (RFC 3961/3962): AES-128/256 block cipher (CBC-CTS done manually for
+# ciphertext stealing), HMAC-SHA1-96 integrity, and PBKDF2-HMAC-SHA1 string-to-key. All pure-Rust
+# RustCrypto, no C deps — keeps the windows-gnu build toolchain-light, same as the rest of the tree.
+aes = "0.8"
+hmac = "0.12"
+sha1 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false }
+# Confounder / nonce randomness for encryption.
+getrandom = "0.2"

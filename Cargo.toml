@@ -3,7 +3,7 @@
 # `crates/` and migrated into incrementally. Build everything with `cargo build`, or a single
 # crate with `cargo build -p sm-auth`.
 [workspace]
-members = ["crates/sm-auth", "crates/sm-smb", "crates/sm-secrets"]
+members = ["crates/sm-auth", "crates/sm-smb", "crates/sm-secrets", "crates/sm-krb"]
 resolver = "2"
 
 [package]

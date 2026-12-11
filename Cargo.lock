@@ -1373,6 +1373,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sm-krb"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "getrandom 0.2.17",
+ "hmac",
+ "pbkdf2",
+ "sha1",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "sm-secrets"
 version = "0.1.0"
 dependencies = [

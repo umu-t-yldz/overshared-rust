@@ -1,0 +1,9 @@
+//! Pure-Rust Kerberos v5 (RFC 4120) building blocks for Active Directory authentication.
+//!
+//! Built in layers: [`crypto`] is the RFC 3961/3962 encryption/checksum core (AES-CTS-HMAC-SHA1,
+//! the etypes a modern AD KDC uses). Later layers (ASN.1 DER, AS-REQ/TGS-REQ, AP-REQ + SPNEGO,
+//! and SMB/LDAP wire-up) build on it. No C/crypto build dependencies.
+
+pub mod crypto;
+
+pub use crypto::{Etype, Key, KrbCryptoError};
