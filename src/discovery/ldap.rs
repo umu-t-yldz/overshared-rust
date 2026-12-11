@@ -110,6 +110,40 @@ pub fn discover_spn_accounts(
     Ok(out)
 }
 
+/// Enumerate user accounts flagged `DONT_REQ_PREAUTH` (the AS-REP roasting target set): the
+/// `userAccountControl` bit `0x400000` (4194304), matched via the LDAP bit-AND rule OID. Returns
+/// their `sAMAccountName`s.
+pub fn discover_no_preauth_accounts(
+    dc: &str,
+    domain: Option<&str>,
+    base_dn: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+    tls: LdapTls,
+) -> anyhow::Result<Vec<String>> {
+    let base = resolve_base(base_dn, domain)?;
+    let mut ldap = connect_and_bind(dc, tls, username, password)?;
+
+    let filter =
+        "(&(samAccountType=805306368)(userAccountControl:1.2.840.113556.1.4.803:=4194304))";
+    let attrs = vec!["sAMAccountName"];
+    let (entries, _res) = ldap
+        .search(&base, Scope::Subtree, filter, attrs)?
+        .success()?;
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let e = SearchEntry::construct(entry);
+        if let Some(sam) = first_attr(&e, "sAMAccountName") {
+            if !sam.is_empty() {
+                out.push(sam);
+            }
+        }
+    }
+    let _ = ldap.unbind();
+    Ok(out)
+}
+
 fn resolve_base(base_dn: Option<&str>, domain: Option<&str>) -> anyhow::Result<String> {
     match (base_dn, domain) {
         (Some(b), _) => Ok(b.to_string()),

@@ -79,6 +79,13 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub kerberoast: bool,
 
+    /// AS-REP roast: LDAP-enumerate accounts with pre-auth disabled (`DONT_REQ_PREAUTH`) and write
+    /// their crackable `$krb5asrep$` hashes (hashcat 18200) to `<output>/asrep_roast.txt` instead of
+    /// a share scan. The roast itself needs no credentials; `--dc` + `--domain` + an LDAP bind
+    /// (`--username`/`--password`, `--ldaps`) are needed only to enumerate the targets.
+    #[arg(long, default_value_t = false)]
+    pub asrep_roast: bool,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]

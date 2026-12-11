@@ -61,6 +61,38 @@ fn ticket_enc_part(ticket_der: &[u8]) -> Result<(i32, Vec<u8>), RoastError> {
     Err(RoastError::NoEncPart)
 }
 
+/// Format an AS-REP enc-part as impacket/hashcat `$krb5asrep$` (hashcat mode 18200 for RC4).
+/// `etype`/`cipher` come from [`crate::client::as_rep_roast`]; `user` is the roasted account.
+pub fn krb5asrep_hash(
+    etype: i32,
+    user: &str,
+    realm: &str,
+    cipher: &[u8],
+) -> Result<String, RoastError> {
+    if etype == 23 {
+        // RC4-HMAC: cipher = checksum(16) ‖ edata.
+        if cipher.len() < 16 {
+            return Err(RoastError::ShortCipher(etype));
+        }
+        Ok(format!(
+            "$krb5asrep$23${user}@{realm}:{}${}",
+            hex(&cipher[..16]),
+            hex(&cipher[16..])
+        ))
+    } else {
+        // AES (17/18): cipher = edata ‖ hmac(12).
+        if cipher.len() < 12 {
+            return Err(RoastError::ShortCipher(etype));
+        }
+        let n = cipher.len();
+        Ok(format!(
+            "$krb5asrep${etype}${user}@{realm}:{}${}",
+            hex(&cipher[n - 12..]),
+            hex(&cipher[..n - 12])
+        ))
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -153,5 +185,28 @@ mod tests {
             krb5tgs_hash(&t, "svc", "LAB.LOCAL", "cifs/x"),
             Err(RoastError::ShortCipher(23))
         ));
+    }
+
+    #[test]
+    fn asrep_rc4_format_matches_impacket() {
+        // 16-byte checksum then 4 bytes edata → $krb5asrep$23$user@REALM:ck$edata (hashcat 18200).
+        let cipher: Vec<u8> = (0u8..20).collect();
+        let h = krb5asrep_hash(23, "noauth", "LAB.LOCAL", &cipher).unwrap();
+        assert_eq!(
+            h,
+            "$krb5asrep$23$noauth@LAB.LOCAL:\
+             000102030405060708090a0b0c0d0e0f$10111213"
+        );
+    }
+
+    #[test]
+    fn asrep_aes_splits_trailing_hmac() {
+        let cipher: Vec<u8> = (0u8..20).collect();
+        let h = krb5asrep_hash(18, "noauth", "LAB.LOCAL", &cipher).unwrap();
+        assert_eq!(
+            h,
+            "$krb5asrep$18$noauth@LAB.LOCAL:\
+             08090a0b0c0d0e0f10111213$0001020304050607"
+        );
     }
 }
