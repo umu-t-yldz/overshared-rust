@@ -5,6 +5,10 @@
 //! and SMB/LDAP wire-up) build on it. No C/crypto build dependencies.
 
 pub mod asn1;
+pub mod client;
 pub mod crypto;
+pub mod messages;
+pub mod time;
 
+pub use client::{get_tgt, KrbError, Tgt};
 pub use crypto::{Etype, Key, KrbCryptoError};
