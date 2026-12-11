@@ -59,13 +59,62 @@ pub fn get_tgt(
     username: &str,
     password: &str,
 ) -> Result<Tgt, KrbError> {
-    let realm = realm.to_uppercase();
-    let mut nonce_bytes = [0u8; 4];
-    getrandom::getrandom(&mut nonce_bytes).expect("getrandom nonce");
-    // Clear the top bit so the DER INTEGER stays compact and unambiguously positive.
-    let nonce = u32::from_be_bytes(nonce_bytes) & 0x7fff_ffff;
+    // Learn the salt/etype, derive the long-term key, then run the pre-auth leg with it.
+    let user_key = derive_user_key(kdc_host, realm, username, password)?;
+    get_tgt_with_key(kdc_host, realm, username, &user_key)
+}
 
-    // --- Leg 1: bare AS-REQ to learn the pre-auth salt/etype. ---
+/// Pass-the-key: obtain a TGT using a long-term Kerberos `key` directly (e.g. a dumped AES256 key),
+/// with no password and no salt probe. The AS-REQ advertises exactly `key`'s etype and carries a
+/// PA-ENC-TIMESTAMP encrypted under `key`; the AS-REP enc-part is decrypted with the same key.
+pub fn get_tgt_with_key(
+    kdc_host: &str,
+    realm: &str,
+    username: &str,
+    key: &Key,
+) -> Result<Tgt, KrbError> {
+    let realm = realm.to_uppercase();
+    let nonce = fresh_nonce();
+    let padata = vec![
+        messages::pa_enc_timestamp(key, &now_kerberos_time()),
+        messages::pa_pac_request(true),
+    ];
+    let req = build_as_req(&realm, username, nonce, &[key.etype], &padata);
+    let resp = kdc_exchange(kdc_host, &req)?;
+    let as_rep = match parse_as_response(&resp)? {
+        AsResponse::Rep(r) => r,
+        AsResponse::Error(e) => {
+            return Err(KrbError::Kdc {
+                code: e.code,
+                text: e.text,
+            })
+        }
+    };
+
+    // Decrypt the AS-REP encrypted part with the client key (usage 3).
+    let plain = key.decrypt(key_usage::AS_REP_ENC_PART, &as_rep.enc_part.cipher)?;
+    let enc = parse_enc_kdc_rep_part(&plain)?;
+    if enc.nonce != nonce {
+        return Err(KrbError::NonceMismatch);
+    }
+    Ok(Tgt {
+        realm,
+        client: username.to_string(),
+        ticket: as_rep.ticket,
+        session_key: enc.session_key,
+    })
+}
+
+/// Probe the KDC for the pre-auth salt/etype (a bare AS-REQ) and derive the client's long-term key
+/// via string-to-key. Exposed so callers can obtain the key for pass-the-key flows.
+pub fn derive_user_key(
+    kdc_host: &str,
+    realm: &str,
+    username: &str,
+    password: &str,
+) -> Result<Key, KrbError> {
+    let realm = realm.to_uppercase();
+    let nonce = fresh_nonce();
     let req1 = build_as_req(&realm, username, nonce, &PREFERRED_ETYPES, &[]);
     let resp1 = kdc_exchange(kdc_host, &req1)?;
     let (etype, salt, iterations) = match parse_as_response(&resp1)? {
@@ -81,37 +130,19 @@ pub fn get_tgt(
         // A KDC that grants without pre-auth would need the default salt; unsupported for now.
         AsResponse::Rep(_) => return Err(KrbError::UnexpectedRep),
     };
+    Ok(string_to_key(
+        etype,
+        password.as_bytes(),
+        salt.as_bytes(),
+        iterations,
+    ))
+}
 
-    // --- Derive the client long-term key and build the PA-ENC-TIMESTAMP leg. ---
-    let user_key = string_to_key(etype, password.as_bytes(), salt.as_bytes(), iterations);
-    let padata = vec![
-        messages::pa_enc_timestamp(&user_key, &now_kerberos_time()),
-        messages::pa_pac_request(true),
-    ];
-    let req2 = build_as_req(&realm, username, nonce, &[etype], &padata);
-    let resp2 = kdc_exchange(kdc_host, &req2)?;
-    let as_rep = match parse_as_response(&resp2)? {
-        AsResponse::Rep(r) => r,
-        AsResponse::Error(e) => {
-            return Err(KrbError::Kdc {
-                code: e.code,
-                text: e.text,
-            })
-        }
-    };
-
-    // --- Decrypt the AS-REP encrypted part with the client key (usage 3). ---
-    let plain = user_key.decrypt(key_usage::AS_REP_ENC_PART, &as_rep.enc_part.cipher)?;
-    let enc = parse_enc_kdc_rep_part(&plain)?;
-    if enc.nonce != nonce {
-        return Err(KrbError::NonceMismatch);
-    }
-    Ok(Tgt {
-        realm,
-        client: username.to_string(),
-        ticket: as_rep.ticket,
-        session_key: enc.session_key,
-    })
+/// A fresh AS/TGS nonce with the top bit cleared (keeps the DER INTEGER compact and positive).
+fn fresh_nonce() -> u32 {
+    let mut b = [0u8; 4];
+    getrandom::getrandom(&mut b).expect("getrandom nonce");
+    u32::from_be_bytes(b) & 0x7fff_ffff
 }
 
 /// Use a TGT to obtain a service ticket for `service` (e.g. `["cifs", "host.realm"]`) from the KDC.
@@ -120,9 +151,7 @@ pub fn get_service_ticket(
     tgt: &Tgt,
     service: &[&str],
 ) -> Result<ServiceTicket, KrbError> {
-    let mut nonce_bytes = [0u8; 4];
-    getrandom::getrandom(&mut nonce_bytes).expect("getrandom nonce");
-    let nonce = u32::from_be_bytes(nonce_bytes) & 0x7fff_ffff;
+    let nonce = fresh_nonce();
     let req = tgs::build_tgs_req(tgt, service, nonce);
     let resp = kdc_exchange(kdc_host, &req)?;
     Ok(tgs::parse_tgs_rep(tgt, &service.join("/"), &resp, nonce)?)

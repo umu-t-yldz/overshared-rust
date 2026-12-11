@@ -13,7 +13,7 @@ pub mod spnego;
 pub mod tgs;
 pub mod time;
 
-pub use client::{get_service_ticket, get_tgt, KrbError, Tgt};
+pub use client::{derive_user_key, get_service_ticket, get_tgt, get_tgt_with_key, KrbError, Tgt};
 pub use crypto::{Etype, Key, KrbCryptoError};
 pub use kirbi::{build_kirbi, parse_kirbi, KirbiError};
 pub use tgs::ServiceTicket;

@@ -39,6 +39,23 @@ impl KerberosAuth {
         })
     }
 
+    /// Pass-the-key: obtain a TGT with a long-term Kerberos `key` (a dumped AES key) instead of a
+    /// password (one AS-REQ, no password on the wire).
+    pub fn acquire_with_key(
+        kdc: &str,
+        realm: &str,
+        username: &str,
+        key: sm_krb::Key,
+    ) -> anyhow::Result<Self> {
+        let tgt = sm_krb::get_tgt_with_key(kdc, realm, username, &key).map_err(|e| {
+            anyhow::anyhow!("Kerberos AS-REQ (pass-the-key) to {kdc} for {username}@{realm}: {e}")
+        })?;
+        Ok(KerberosAuth {
+            tgt: Arc::new(tgt),
+            kdc: kdc.to_string(),
+        })
+    }
+
     /// Pass-the-ticket: build from an already-obtained TGT (parsed from a `.kirbi`), so no AS-REQ /
     /// password is needed — only the KDC to mint service tickets against.
     pub fn from_tgt(tgt: sm_krb::Tgt, kdc: &str) -> Self {

@@ -316,7 +316,7 @@ fn build_kerberos_auth(
         return Ok(smb::pure::KerberosAuth::from_tgt(tgt, kdc));
     }
 
-    // Password path: obtain a fresh TGT with an AS-REQ.
+    // Both the pass-the-key and password paths need the realm and the (bare) account name.
     let realm = cli
         .domain
         .as_deref()
@@ -329,12 +329,40 @@ fn build_kerberos_auth(
         .as_deref()
         .filter(|u| !u.is_empty())
         .ok_or_else(|| anyhow::anyhow!("--kerberos requires --username"))?;
-    let password =
-        password.ok_or_else(|| anyhow::anyhow!("--kerberos requires --password (to get a TGT)"))?;
     // Bare account name: drop a DOMAIN\ prefix or an @REALM suffix if present.
     let user = user_raw.rsplit('\\').next().unwrap_or(user_raw);
     let user = user.split('@').next().unwrap_or(user);
+
+    // Pass-the-key: a dumped AES key stands in for the password (still one AS-REQ).
+    if let Some(aes_hex) = cli.aes_key.as_deref() {
+        let key = parse_aes_key(aes_hex)?;
+        return smb::pure::KerberosAuth::acquire_with_key(kdc, realm, user, key);
+    }
+
+    // Password path: obtain a fresh TGT with an AS-REQ.
+    let password =
+        password.ok_or_else(|| anyhow::anyhow!("--kerberos requires --password (to get a TGT)"))?;
     smb::pure::KerberosAuth::acquire(kdc, realm, user, password)
+}
+
+/// Parse an `--aes-key` hex string (whitespace ignored) into a Kerberos AES key — 16 bytes (32 hex)
+/// for AES128, 32 bytes (64 hex) for AES256.
+fn parse_aes_key(hex: &str) -> anyhow::Result<sm_krb::Key> {
+    let cleaned: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(2) {
+        anyhow::bail!("--aes-key has an odd number of hex digits");
+    }
+    let bytes = (0..cleaned.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| anyhow::anyhow!("--aes-key is not valid hex"))?;
+    let etype = match bytes.len() {
+        16 => sm_krb::Etype::Aes128CtsHmacSha1_96,
+        32 => sm_krb::Etype::Aes256CtsHmacSha1_96,
+        n => anyhow::bail!("--aes-key must be 32 hex (AES128) or 64 hex (AES256), got {n} bytes"),
+    };
+    sm_krb::Key::new(etype, bytes).map_err(|e| anyhow::anyhow!("invalid AES key: {e}"))
 }
 
 /// Parse the 16-byte NT/MD4 hash from `--nt-hash` (`LM:NT` or a bare 32-hex NT hash) for DPAPI
@@ -404,11 +432,12 @@ fn gather_smb(
     // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
     // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
     // drives both the enumerate and crawl paths via the pure-Rust backend.
-    let kerb: Option<smb::pure::KerberosAuth> = if cli.kerberos || cli.ticket.is_some() {
-        Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
-    } else {
-        None
-    };
+    let kerb: Option<smb::pure::KerberosAuth> =
+        if cli.kerberos || cli.ticket.is_some() || cli.aes_key.is_some() {
+            Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
+        } else {
+            None
+        };
     let creds = SmbCredentials {
         domain: cli.domain.clone(),
         username: cli.username.clone(),
@@ -591,4 +620,36 @@ fn gather_smb(
     };
 
     Ok((computers, shares, files, secrets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_aes_key_accepts_aes128_and_aes256() {
+        let k128 = parse_aes_key(&"ab".repeat(16)).unwrap();
+        assert_eq!(k128.etype, sm_krb::Etype::Aes128CtsHmacSha1_96);
+        assert_eq!(k128.bytes.len(), 16);
+
+        // Whitespace (e.g. pasted in groups) is ignored; 64 hex → AES256.
+        let k256 = parse_aes_key(
+            "00112233 44556677 8899aabb ccddeeff 00112233 44556677 8899aabb ccddeeff",
+        )
+        .unwrap();
+        assert_eq!(k256.etype, sm_krb::Etype::Aes256CtsHmacSha1_96);
+        assert_eq!(k256.bytes.len(), 32);
+        assert_eq!(k256.bytes[0], 0x00);
+        assert_eq!(k256.bytes[31], 0xff);
+    }
+
+    #[test]
+    fn parse_aes_key_rejects_bad_input() {
+        // Wrong length (not 16 or 32 bytes).
+        assert!(parse_aes_key(&"aa".repeat(20)).is_err());
+        // Odd number of hex digits.
+        assert!(parse_aes_key("abc").is_err());
+        // Non-hex characters.
+        assert!(parse_aes_key(&"zz".repeat(32)).is_err());
+    }
 }

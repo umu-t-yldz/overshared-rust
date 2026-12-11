@@ -66,6 +66,12 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub ticket: Option<PathBuf>,
 
+    /// Pass-the-key: authenticate with a dumped AES Kerberos key (32 hex = AES128, 64 hex = AES256)
+    /// instead of a password. Implies `--kerberos`; needs `--username` + `--domain` (realm) and
+    /// `--dc`/`--target` (the KDC). The key does an AS-REQ but never crosses the SMB wire.
+    #[arg(long, value_name = "HEX")]
+    pub aes_key: Option<String>,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]
