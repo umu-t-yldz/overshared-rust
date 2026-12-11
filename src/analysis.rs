@@ -34,6 +34,7 @@ pub const EXCESSIVE_TRUSTEES: &[&str] = &[
     "authenticated users",
     "users", // BUILTIN\Users
     "domain users",
+    "domain guests",
     "domain computers",
 ];
 

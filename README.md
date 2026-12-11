@@ -5,12 +5,15 @@ SMB shares and their ACLs, crawl readable shares, recover credentials from the f
 flag excessive-privilege / high-risk exposures, and produce a self-contained interactive report.
 
 > **Status: broad working core.** Discovery, SMB share + ACL enumeration (two backends),
-> recursive crawling, a 54-parser secret-extraction engine with known-key crypto and offline
+> recursive crawling, a 57-parser secret-extraction engine with known-key crypto and offline
 > DPAPI decryption, post-scan insights, an interactive HTML dashboard, modern CSV + JSON output,
 > and a legacy PowerHuntShares-compatible export are all implemented and verified against a live
 > Windows Server 2025 — including the pure-Rust backend authenticating (NTLMv2 + **pass-the-hash**),
 > negotiating **SMB 3.1.1**, signing against a **signing-required** host, and **AES-128-GCM
-> encrypting** (auto-engaging on encrypt-required shares). See the roadmap for what remains.
+> encrypting** (auto-engaging on encrypt-required shares). The pure-Rust backend is also
+> **verified against a real `lab.local` domain controller** — enumerating the DC's shares with
+> mandatory signing and resolving domain SIDs (`Domain Users`/`Domain Admins`/…) to names. See
+> the roadmap for what remains (LSAT lookup for custom SIDs, a hardened LDAP bind, Kerberos, MS-BKRP).
 
 ## Pipeline
 
@@ -181,8 +184,11 @@ from synthetic data with
 ## Analysis rules
 
 * **Excessive** = an `Allow` ACE for a broad trustee — by name (Everyone, Authenticated Users,
-  BUILTIN\Users, Domain Users, Domain Computers, plus `--extra-trustees`) **or by well-known
-  SID** (`S-1-1-0`, `S-1-5-11`, `S-1-5-7`, `S-1-5-32-545`, domain RID 513/514/515).
+  BUILTIN\Users, Domain Users, Domain Guests, Domain Computers, plus `--extra-trustees`) **or by
+  well-known SID** (`S-1-1-0`, `S-1-5-11`, `S-1-5-7`, `S-1-5-32-545`, domain RID 513/514/515).
+  Domain-relative SIDs with well-known RIDs (500–527: Administrator, Domain Admins/Users/Guests/
+  Computers, Enterprise Admins, …) are resolved to their names in ACL output; custom principals
+  (RID ≥ 1000) are shown as raw SIDs pending an LSAT lookup.
 * **Excluded** from excessive analysis: `print$`, `prnproc$`, `printer`, `netlogon`, `sysvol`.
 * **High risk** share names: `wwwroot`, `inetpub`, `c$`, `admin$`.
 * Write/modify implied by permissions containing full / change / write / modify.
@@ -220,7 +226,11 @@ from synthetic data with
 - [~] Async tokio pipeline (bounded `Semaphore` concurrency) — the scheduling primitive `pipeline::run_bounded` is **built & unit-tested** (order-preserving, concurrency-capped) and **crawl-phase resume is done** (extracted-secrets-per-host checkpoint); only the live-path rayon→tokio migration remains, deferred as optional polish
 - [x] SMB 3.1.1 negotiate contexts (preauth-integrity hash) → signing against signing-*required* servers (DC prerequisite); live-verified vs Server 2025 (SecurityMode=0x3)
 - [x] SMB3 encryption (AES-128-GCM over the TRANSFORM_HEADER; 3.1.1 cipher-key KDF; server-cipher negotiate context) — auto-engages on shares flagged `SMB2_SHAREFLAG_ENCRYPT_DATA`; live-verified vs Server 2025 (full encrypted DCERPC share/ACL enum + transparent encrypt-required-share crawl)
-- [ ] SPNEGO/Kerberos (needs a KDC / domain to verify — next after Stage B domain promotion)
+- [x] **Stage B: pure-Rust backend verified against a real `lab.local` DC** — NTLMv2 + mandatory signing enumerates the DC's 11 shares, crawls, and recovers 8 secrets / 16 findings against a Windows2025-mode domain controller
+- [x] Well-known domain SID→name resolution (`S-1-5-21-…-RID`, RIDs 500–527 → Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; live-verified vs the DC
+- [ ] LSAT SID→name resolution over `\lsarpc` (`LsarLookupSids2`) — resolve custom domain principals (RID ≥ 1000) to `DOMAIN\name`, reusing the DCERPC stack
+- [ ] LDAP hardened bind (LDAPS 636 / sign+seal) — a plain 389 simple bind is rejected by a modern DC (`strongerAuthRequired`, verified live); required for `--dc`/`--domain` discovery
+- [ ] SPNEGO/Kerberos (KDC now available on the `lab.local` DC to verify against)
 - [x] DPAPI auto-wiring *into the scan* (`--dpapi-sid`): harvest master-key files during crawl, parse SID from their `Protect\<SID>` path, post-process encrypted RDP/PSCredential (hex) + NuGet (base64) findings through the `Resolver` → plaintext inline (runs automatically when a credential is supplied; live-smoke-verified)
 - [ ] DPAPI domain backup key (MS-BKRP) for master keys no user credential can unseal; libsmbclient ACLs
 - [ ] CI matrix + release binaries (Windows-gnu + Linux)

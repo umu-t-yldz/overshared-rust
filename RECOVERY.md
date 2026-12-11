@@ -5,7 +5,10 @@ from DC promotion, or a lost session), read this file top to bottom before doing
 the single source of truth for *where the project is right now* and *what to do next*. Update it
 whenever state changes materially.
 
-**As of:** 2026-12-11 — **Stage B promotion is ARMED but not yet run** (see "Stage B" + "RESUME HERE").
+**As of:** 2026-12-11 — **STAGE B DONE: the box is now the `lab.local` DC** (`DomainRole 5`, DC
+`ShareMapperWindows.lab.local`, forest/domain mode Windows2025). Domain lab built; pure-Rust backend
+live-verified against the DC; domain SID→name resolution shipped (chunk 31). Next build: **LSAT**
+(custom SID resolution) or **LDAP hardened bind** (see "Stage B" + "RESUME HERE").
 **Working dir:** `C:\Users\Administrator\Documents\shareMapper\rust` (the Rust tool; the parent
 `shareMapper\` also holds the original PowerShell `Scripts/` — **not** part of the Rust project).
 
@@ -24,11 +27,11 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **231 tests green** (root 88, sm-secrets 100, sm-smb 33, sm-auth 8, integration 2; +1 doctest ignored).
+- **234 tests green** (root 88, sm-secrets 100, sm-smb 36, sm-auth 8, integration 2; +1 doctest ignored).
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - 57 secret parsers; 13-column insights dashboard; remediation section; heuristic fingerprinting.
-- Last completed chunk: **(30)** Path-aware parser trigger (`Trigger::PathContains` + `Registry::wants_path`) + AWS SSO/CLI token-cache parser (sha-named `*.json` under `.aws/sso|cli/cache`) → 57 parsers, live-verified via `secretscan` (control file outside the cache dir correctly ignored). Earlier this session: (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`, sibling `<file>.crawl`; persists extracted secrets per host since file content is `#[serde(skip)]`, live-verified on the loopback lab), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption (auto-enables on `SMB2_SHAREFLAG_ENCRYPT_DATA` shares), (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
-- **Release binary builds clean** → `target\release\sharemapper.exe` (~3.9 MB).
+- Last completed chunk: **(31)** well-known domain SID→name resolution — `sm-smb::sd::well_known_name` now resolves `S-1-5-21-<domain>-<RID>` for RIDs 500–527 (Administrator/Domain Admins/Users/Guests/Computers/Enterprise Admins/…); custom RIDs ≥1000 left raw pending LSAT; `domain guests` added to `EXCESSIVE_TRUSTEES` so 514 stays flagged after resolving to a name (detection parity verified byte-identical). **Live-verified vs the DC.** Earlier this session: **Stage B promotion** (box → `lab.local` DC; pure-Rust backend enumerates the DC's 11 shares live), (30) path-aware parser trigger + AWS SSO/CLI token caches → 57 parsers, (29) MSAL + GitHub CLI token-cache parsers, (28) crawl-phase resume (`resume::CrawlCheckpoint`), (27) Firefox/Terraform Cloud parsers, (26) SMB3 AES-128-GCM encryption, (23) SMB 3.1.1 preauth-integrity signing vs a signing-REQUIRED host, (24) server-response signature verification, (25) PKCS#12/Java-keystore/`.udl` parsers. See PROGRESS.md "Done" list.
+- **Release binary builds clean** → `target\release\sharemapper.exe` (~3.8 MB).
 
 ## How to build & verify (exact environment — THIS MATTERS, read the gotcha)
 
@@ -83,9 +86,9 @@ cargo build --release --manifest-path C:\Users\Administrator\Documents\shareMapp
 **Goal:** stand up a real test environment on this box so the infra-blocked items (remote crawl
 e2e, pass-the-hash, signing-required, Kerberos, LDAP discovery, MS-BKRP) can be *hard-tested*.
 
-**Box facts:** `sharemapperwind\administrator`, elevated admin; VMware guest; **WORKGROUP**;
-Server 2025; AD-DS / DNS / Hyper-V installable; FS-FileServer installed; SMB signing currently
-NOT required (toggleable).
+**Box facts:** VMware guest; Server 2025; hostname `ShareMapperWindows`; IP `192.168.30.141`.
+**Now a domain controller** (`lab.local`, NetBIOS `LAB`) as of 2026-12-11 — the Claude session runs
+as `LAB\Administrator`. (Was a WORKGROUP standalone server through Stage A.)
 
 **LAB STATE: STAGE A BUILT (2026-12-08).** Root `C:\ShareMapperLab`. Builder (durable copy):
 `C:\ShareMapperLab\_build\stageA.ps1` (re-runnable/idempotent).
@@ -116,35 +119,35 @@ NOT required (toggleable).
   ~one fragment of shares); fixed by draining the pipe until a `PFC_LAST` fragment
   (`dcerpc::message_complete`). Re-verified: all 509 shares enumerate.
 
-**Stage B (ARMED, reboots the box → kills the session):** promote to `lab.local` single-node forest
-for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.**
-- **Promotion script is ready:** `C:\ShareMapperLab\_build\stageB.ps1` (idempotent — exits if already
-  a DC). It installs AD-DS, then `Install-ADDSForest -DomainName lab.local -DomainNetbiosName LAB
-  -InstallDns` and **auto-reboots**. DSRM password = the lab password, read at runtime from
-  `LAB-CREDENTIALS.txt` (never hardcoded). Prereqs before running it: GitHub pushed (done) **and the
-  user has taken a fresh VMware snapshot** (the step that gates the reboot).
-- **What promotion changes:** the box becomes a DC (`DomainRole` 4→5). The **Stage A local accounts
-  are removed** (a DC has no local SAM) — `smlab_user1/svc/pth/admin` vanish; the former local
-  `Administrator` becomes `LAB\Administrator` (same password). The share *folders* under
-  `C:\ShareMapperLab` survive but their local-SID ACLs are orphaned, so Stage B rebuilds the lab with
-  **domain** principals.
-- **Post-reboot (do these in the new session):**
-  1. Read this file. Verify the DC: `Get-ADDomain`, `Get-ADForest`, `(Get-CimInstance
-     Win32_ComputerSystem).DomainRole` = 5, and DNS resolves `lab.local`.
-  2. Rebuild the lab with domain principals: create a domain test user (e.g. `LAB\smlab_dom`) with the
-     lab password + a couple of shares whose ACLs grant domain groups (Domain Users / a custom group),
-     so there are domain-SID ACLs to enumerate. (Write `_build\stageB_lab.ps1` for this.)
-  3. **Test with EXISTING code first (no new build needed):**
-     - LDAP discovery: `sharemapper --dc 192.168.30.141 --domain lab.local -u LAB\smlab_dom -p <pw>`
-       (exercises `discovery::ldap::discover_computers`).
-     - Pure-Rust enum against the DC (DCs REQUIRE signing — supported since chunk 23):
-       `sharemapper --pure --target 192.168.30.141 -u LAB\smlab_dom -p <pw>` (and `--nt-hash` PtH).
-  4. **Then BUILD the domain-only features** (these are NOT implemented yet; Stage B is the env to
-     build + verify them): Kerberos/SPNEGO auth (GSS/ASN.1 + KDC), LDAP hardening (paged search, OS/UAC
-     filters, LDAPS), MS-BKRP domain backup-key DPAPI. See PROGRESS.md "Next".
-  - **Credentials caveat:** the new session must run as a domain admin to do steps 2–4. If the Claude
-    session does not persist as `LAB\Administrator` across the reboot, the user may need to log in /
-    relaunch it elevated. `LAB\Administrator`'s password is whatever the local Administrator's was.
+**Stage B: DONE (2026-12-11) — the box is the `lab.local` DC.** `stageB.ps1` ran `Install-ADDSForest`
+and the box rebooted into a Windows2025-mode forest-root DC. Verified live: `DomainRole 5`,
+`Get-ADDomain` DNSRoot `lab.local` / NetBIOS `LAB`, DC `ShareMapperWindows.lab.local`, DomainSID
+`S-1-5-21-702416465-2486622974-2972522756`, DNS self-resolves `lab.local`→192.168.30.141, and
+NTDS/ADWS/KDC/Netlogon/DNS all Running. (This Claude session **survived** the reboot.)
+- **What promotion actually did** (differs from the earlier prediction): first-DC promotion
+  **migrated the Stage A local users INTO AD** — `smlab_user1/svc/pth/admin` are now *domain*
+  accounts (visible in `Get-ADUser`), not removed. The former local `Administrator` is now
+  `LAB\Administrator` (the Claude session runs as it). The 6 share *folders + their SMB share
+  definitions survived* (`Get-SmbShare` shows all 6); Everyone/Authenticated-Users ACEs are
+  well-known SIDs so they still resolve.
+- **Domain lab built:** `C:\ShareMapperLab\_build\stageB_lab.ps1` (idempotent) adds `smlab_dom`
+  (regular domain user, `smlab_dom_users` group) + `smlab_da` (Domain Admin), both on the existing
+  lab password, and grants domain-group ACLs: `LAB\smlab_dom_users` Read on `Finance$`,
+  `LAB\Domain Users` Change on `Public` (so there are domain SIDs to enumerate/resolve).
+- **Existing code live-verified vs the DC (2026-12-11):**
+  - **Pure-Rust NTLMv2 + mandatory signing WORKS against the DC:** `--pure --target 192.168.30.141
+    -u LAB\smlab_da -p <pw>` → 11 shares (6 lab + SYSVOL/NETLOGON + ADMIN$/C$/IPC$), 38 crawled /
+    14 interesting, 8 secrets, 16 findings. The whole pure stack (NTLMv2, SMB signing, DCERPC
+    level-502 ACLs, crawl, secret extraction) runs unchanged against a hardened DC. ✓
+  - **Domain SIDs now resolve** (chunk 31): `Domain Users` prints by name; the custom
+    `smlab_dom_users` (RID 1126) stays a raw SID (needs LSAT).
+  - **LDAP discovery FAILS against the modern DC** (gap): `--dc 192.168.30.141 --domain lab.local`
+    → `strongerAuthRequired` — Server 2025 rejects an unsigned simple bind on 389. Needs LDAPS
+    (636/TLS) or a sign/seal bind. **This is the next build** (see RESUME HERE).
+- **Remaining domain features to BUILD** (Stage B is the env to build + verify them): **LSAT**
+  SID→name over `\lsarpc` (`LsarLookupSids2`) for custom principals; **LDAP hardened bind**
+  (LDAPS / sign+seal); **Kerberos/SPNEGO** (KDC now available); **MS-BKRP** domain backup-key DPAPI.
+  See PROGRESS.md "Next".
 
 ## Git / GitHub
 
@@ -179,9 +182,16 @@ for Kerberos, LDAP discovery, MS-BKRP. **Resume via this file after reboot.**
    rejected with STATUS_INVALID_PARAMETER even on a required server, but an *unsigned* final leg is
    accepted; so we send it unsigned, fold it into the preauth hash, and sign from TREE_CONNECT on
    with the 3.1.1 key. Also handles interim STATUS_PENDING async responses (`recv_final`).
-4. **Stage B (ARMED):** run `C:\ShareMapperLab\_build\stageB.ps1` to promote to `lab.local` — it
-   **auto-reboots and kills this session**. Prereqs: GitHub pushed (done) + the user has taken a fresh
-   VM snapshot (see `SNAPSHOT-DEFENDER.md`). After reboot, come back here and follow the Stage B
-   "Post-reboot" checklist above (verify DC → rebuild domain lab → test LDAP/pure-NTLM with existing
-   code → build Kerberos/LDAP-hardening/MS-BKRP).
-5. Continue the roadmap "Next (in order)" list in PROGRESS.md.
+4. **Stage B: DONE** (box promoted to the `lab.local` DC; see the Stage B section above). The domain
+   lab is built (`smlab_dom`/`smlab_da`, both on the lab password) and the pure-Rust backend is
+   live-verified against the DC.
+5. **BUILD next (domain features, in order):**
+   a. **LSAT SID→name over DCERPC** — resolve custom domain principals (RID ≥ 1000, e.g.
+      `smlab_dom_users`, currently a raw SID) to `DOMAIN\name` via `\lsarpc` `LsarOpenPolicy2` +
+      `LsarLookupSids2` (MS-LSAT), reusing the existing DCERPC/NDR stack. Live-verifiable now against
+      the DC (`--pure --target 192.168.30.141 -u LAB\smlab_da`).
+   b. **LDAP hardened bind** — fix `--dc`/`--domain` discovery: do LDAPS (636) or a sign/seal bind
+      (a plain 389 simple bind is rejected `strongerAuthRequired`, verified live).
+   c. **Kerberos/SPNEGO** (KDC now available) and **MS-BKRP** domain backup-key DPAPI.
+   (Test any new domain code with `smlab_da` / `smlab_dom`; password in `LAB-CREDENTIALS.txt`.)
+6. Continue the roadmap "Next (in order)" list in PROGRESS.md.

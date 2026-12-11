@@ -86,8 +86,15 @@ pub fn parse_dacl(sd: &[u8]) -> Result<Vec<Ace>, SdError> {
     Ok(out)
 }
 
-/// Friendly name for a well-known SID, if recognised.
+/// Friendly name for a well-known SID, if recognised. Covers the universal fixed SIDs and the
+/// domain-relative well-known RIDs (`S-1-5-21-<domain>-<RID>` for RID 500–527), so a DC's share
+/// ACLs show e.g. `Domain Users` / `Domain Admins` instead of a raw SID. Custom principals (RID
+/// >= 1000) are not well-known and return `None` (they need an LSA/LDAP lookup to resolve).
 pub fn well_known_name(sid: &str) -> Option<&'static str> {
+    exact_well_known(sid).or_else(|| domain_rid_name(sid))
+}
+
+fn exact_well_known(sid: &str) -> Option<&'static str> {
     Some(match sid {
         "S-1-0-0" => "Null",
         "S-1-1-0" => "Everyone",
@@ -99,6 +106,45 @@ pub fn well_known_name(sid: &str) -> Option<&'static str> {
         "S-1-5-32-545" => "Users",
         "S-1-5-32-546" => "Guests",
         "S-1-5-32-547" => "Power Users",
+        _ => return None,
+    })
+}
+
+/// Resolve a domain-relative SID `S-1-5-21-a-b-c-RID` to the universal name for its well-known RID.
+/// The domain identifier (a-b-c) varies per domain but the RID→name mapping is fixed. Returns
+/// `None` for anything that is not exactly `S-1-5-21-<3 numeric subauths>-<well-known RID>`.
+fn domain_rid_name(sid: &str) -> Option<&'static str> {
+    let rest = sid.strip_prefix("S-1-5-21-")?;
+    let mut parts = rest.split('-');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    let rid = parts.next()?;
+    if parts.next().is_some() {
+        return None; // more than a-b-c-RID -> not a plain domain principal SID
+    }
+    // All four components must be numeric (u32 subauthorities).
+    if [a, b, c, rid].iter().any(|p| p.parse::<u32>().is_err()) {
+        return None;
+    }
+    Some(match rid.parse::<u32>().ok()? {
+        500 => "Administrator",
+        501 => "Guest",
+        502 => "krbtgt",
+        512 => "Domain Admins",
+        513 => "Domain Users",
+        514 => "Domain Guests",
+        515 => "Domain Computers",
+        516 => "Domain Controllers",
+        517 => "Cert Publishers",
+        518 => "Schema Admins",
+        519 => "Enterprise Admins",
+        520 => "Group Policy Creator Owners",
+        521 => "Read-only Domain Controllers",
+        522 => "Cloneable Domain Controllers",
+        525 => "Protected Users",
+        526 => "Key Admins",
+        527 => "Enterprise Key Admins",
         _ => return None,
     })
 }
@@ -161,5 +207,42 @@ mod tests {
         assert!(aces[0].allow);
         assert_eq!(mask_to_right(aces[0].mask), "Full Control");
         assert_eq!(well_known_name(&aces[0].sid), Some("Everyone"));
+    }
+
+    #[test]
+    fn resolves_well_known_domain_rids() {
+        // Domain-relative RIDs resolve regardless of the domain identifier.
+        assert_eq!(
+            well_known_name("S-1-5-21-702416465-2486622974-2972522756-513"),
+            Some("Domain Users")
+        );
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-512"), Some("Domain Admins"));
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-514"), Some("Domain Guests"));
+        assert_eq!(
+            well_known_name("S-1-5-21-1-2-3-515"),
+            Some("Domain Computers")
+        );
+        assert_eq!(
+            well_known_name("S-1-5-21-1-2-3-519"),
+            Some("Enterprise Admins")
+        );
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-500"), Some("Administrator"));
+    }
+
+    #[test]
+    fn custom_domain_principals_are_not_well_known() {
+        // RID >= 1000 is a tenant-specific user/group; needs an LSA/LDAP lookup, not a static map.
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-1126"), None);
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-1000"), None);
+    }
+
+    #[test]
+    fn non_domain_or_malformed_sids_fall_through() {
+        // Fixed well-known still works, and non-matching shapes return None (raw SID is shown).
+        assert_eq!(well_known_name("S-1-5-18"), Some("SYSTEM"));
+        assert_eq!(well_known_name("S-1-5-21-1-2-3"), None); // no RID component
+        assert_eq!(well_known_name("S-1-5-21-1-2-3-4-513"), None); // too many components
+        assert_eq!(well_known_name("S-1-5-21-a-b-c-513"), None); // non-numeric domain id
+        assert_eq!(well_known_name("not-a-sid"), None);
     }
 }
