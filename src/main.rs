@@ -292,6 +292,31 @@ fn build_kerberos_auth(
     cli: &Cli,
     password: Option<&str>,
 ) -> anyhow::Result<smb::pure::KerberosAuth> {
+    // The KDC (to mint service tickets) is needed on every Kerberos path.
+    let kdc = cli
+        .dc
+        .as_deref()
+        .or(cli.target.as_deref())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--kerberos requires --dc (the KDC) or --target"))?;
+
+    // Pass-the-ticket: a .kirbi supplies the TGT directly (realm/user come from it) — no password,
+    // no AS-REQ.
+    if let Some(ticket_path) = cli.ticket.as_deref() {
+        let raw = std::fs::read(ticket_path)
+            .with_context(|| format!("reading ticket file {}", ticket_path.display()))?;
+        let tgt = sm_krb::parse_kirbi(&raw)
+            .map_err(|e| anyhow::anyhow!("parsing .kirbi {}: {e}", ticket_path.display()))?;
+        info!(
+            "pass-the-ticket: loaded TGT for {}@{} from {}",
+            tgt.client,
+            tgt.realm,
+            ticket_path.display()
+        );
+        return Ok(smb::pure::KerberosAuth::from_tgt(tgt, kdc));
+    }
+
+    // Password path: obtain a fresh TGT with an AS-REQ.
     let realm = cli
         .domain
         .as_deref()
@@ -306,12 +331,6 @@ fn build_kerberos_auth(
         .ok_or_else(|| anyhow::anyhow!("--kerberos requires --username"))?;
     let password =
         password.ok_or_else(|| anyhow::anyhow!("--kerberos requires --password (to get a TGT)"))?;
-    let kdc = cli
-        .dc
-        .as_deref()
-        .or(cli.target.as_deref())
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("--kerberos requires --dc (the KDC) or --target"))?;
     // Bare account name: drop a DOMAIN\ prefix or an @REALM suffix if present.
     let user = user_raw.rsplit('\\').next().unwrap_or(user_raw);
     let user = user.split('@').next().unwrap_or(user);
@@ -385,7 +404,7 @@ fn gather_smb(
     // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
     // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
     // drives both the enumerate and crawl paths via the pure-Rust backend.
-    let kerb: Option<smb::pure::KerberosAuth> = if cli.kerberos {
+    let kerb: Option<smb::pure::KerberosAuth> = if cli.kerberos || cli.ticket.is_some() {
         Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
     } else {
         None

@@ -39,6 +39,15 @@ impl KerberosAuth {
         })
     }
 
+    /// Pass-the-ticket: build from an already-obtained TGT (parsed from a `.kirbi`), so no AS-REQ /
+    /// password is needed — only the KDC to mint service tickets against.
+    pub fn from_tgt(tgt: sm_krb::Tgt, kdc: &str) -> Self {
+        KerberosAuth {
+            tgt: Arc::new(tgt),
+            kdc: kdc.to_string(),
+        }
+    }
+
     /// Request a `cifs/<host>` service ticket (one TGS-REQ). `host` must be the SPN FQDN.
     fn service_ticket(&self, host: &str) -> anyhow::Result<sm_krb::ServiceTicket> {
         sm_krb::get_service_ticket(&self.kdc, &self.tgt, &["cifs", host])

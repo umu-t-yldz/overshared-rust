@@ -375,7 +375,7 @@ pub fn parse_enc_kdc_rep_part(plaintext: &[u8]) -> Result<EncKdcRepPart, MsgErro
     })
 }
 
-fn parse_encryption_key(wrapped: &[u8]) -> Result<Key, MsgError> {
+pub(crate) fn parse_encryption_key(wrapped: &[u8]) -> Result<Key, MsgError> {
     let mut d = Der::new(wrapped);
     let mut s = d.enter(TAG_SEQUENCE)?;
     let mut keytype = None;

@@ -60,6 +60,12 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub kerberos: bool,
 
+    /// Pass-the-ticket: use a `.kirbi` TGT (Rubeus/mimikatz `KRB-CRED`, raw or base64) instead of a
+    /// password. Implies `--kerberos`; realm/user come from the ticket, so only `--dc`/`--target`
+    /// (the KDC) is still needed. No password crosses the wire and no AS-REQ is made.
+    #[arg(long, value_name = "FILE")]
+    pub ticket: Option<PathBuf>,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]
