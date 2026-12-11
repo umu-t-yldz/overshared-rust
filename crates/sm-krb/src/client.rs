@@ -12,6 +12,7 @@ use crate::messages::{
     self, build_as_req, key_usage, parse_as_response, parse_enc_kdc_rep_part, parse_etype_info2,
     AsResponse, MsgError,
 };
+use crate::tgs::{self, ServiceTicket, TgsError};
 use crate::time::now_kerberos_time;
 
 const KDC_TCP_PORT: u16 = 88;
@@ -25,6 +26,8 @@ pub enum KrbError {
     Io(#[from] std::io::Error),
     #[error("message: {0}")]
     Msg(#[from] MsgError),
+    #[error("TGS: {0}")]
+    Tgs(#[from] TgsError),
     #[error("crypto: {0}")]
     Crypto(#[from] KrbCryptoError),
     #[error("KDC returned error code {code}{}", .text.as_deref().map(|t| format!(" ({t})")).unwrap_or_default())]
@@ -109,6 +112,20 @@ pub fn get_tgt(
         ticket: as_rep.ticket,
         session_key: enc.session_key,
     })
+}
+
+/// Use a TGT to obtain a service ticket for `service` (e.g. `["cifs", "host.realm"]`) from the KDC.
+pub fn get_service_ticket(
+    kdc_host: &str,
+    tgt: &Tgt,
+    service: &[&str],
+) -> Result<ServiceTicket, KrbError> {
+    let mut nonce_bytes = [0u8; 4];
+    getrandom::getrandom(&mut nonce_bytes).expect("getrandom nonce");
+    let nonce = u32::from_be_bytes(nonce_bytes) & 0x7fff_ffff;
+    let req = tgs::build_tgs_req(tgt, service, nonce);
+    let resp = kdc_exchange(kdc_host, &req)?;
+    Ok(tgs::parse_tgs_rep(tgt, &service.join("/"), &resp, nonce)?)
 }
 
 /// Choose the best etype from PA-ETYPE-INFO2 and resolve its salt + iteration count.

@@ -93,11 +93,17 @@ pub fn pa_pac_request(include: bool) -> Vec<u8> {
     pa_data(padata_type::PAC_REQUEST, &body)
 }
 
-/// `KDC-REQ-BODY` for an AS-REQ.
+/// forwardable | renewable | canonicalize | renewable-ok — a KDC-options set AD accepts.
+pub(crate) const KDC_OPTIONS: u32 = 0x4081_0010;
+/// Far-future expiry (`till`), as impacket uses.
+pub(crate) const TILL: &str = "20370913024805Z";
+
+/// `KDC-REQ-BODY`. `cname` is present for AS-REQ (the user) and omitted for TGS-REQ (identity comes
+/// from the ticket).
 #[allow(clippy::too_many_arguments)]
-fn kdc_req_body(
+pub(crate) fn kdc_req_body(
     kdc_options: u32,
-    cname: &[u8],
+    cname: Option<&[u8]>,
     realm: &str,
     sname: &[u8],
     till: &str,
@@ -106,15 +112,16 @@ fn kdc_req_body(
 ) -> Vec<u8> {
     let opts = kdc_options.to_be_bytes();
     let etype_items: Vec<Vec<u8>> = etypes.iter().map(|e| int(e.id() as i64)).collect();
-    sequence(&[
-        explicit(0, &bit_string(&opts)),
-        explicit(1, cname),
-        explicit(2, &general_string(realm)),
-        explicit(3, sname),
-        explicit(5, &generalized_time(till)),
-        explicit(7, &int(nonce as i64)),
-        explicit(8, &sequence(&etype_items)),
-    ])
+    let mut fields = vec![explicit(0, &bit_string(&opts))];
+    if let Some(c) = cname {
+        fields.push(explicit(1, c));
+    }
+    fields.push(explicit(2, &general_string(realm)));
+    fields.push(explicit(3, sname));
+    fields.push(explicit(5, &generalized_time(till)));
+    fields.push(explicit(7, &int(nonce as i64)));
+    fields.push(explicit(8, &sequence(&etype_items)));
+    sequence(&fields)
 }
 
 /// Build a full AS-REQ (`[APPLICATION 10] KDC-REQ`). `padata` are complete PA-DATA entries (may be
@@ -126,12 +133,17 @@ pub fn build_as_req(
     etypes: &[Etype],
     padata: &[Vec<u8>],
 ) -> Vec<u8> {
-    // forwardable | renewable | canonicalize | renewable-ok — a set AD accepts.
-    const KDC_OPTIONS: u32 = 0x4081_0010;
-    const TILL: &str = "20370913024805Z"; // far-future expiry, as impacket uses
     let cname = principal_name(name_type::PRINCIPAL, &[client]);
     let sname = principal_name(name_type::SRV_INST, &["krbtgt", realm]);
-    let body = kdc_req_body(KDC_OPTIONS, &cname, realm, &sname, TILL, nonce, etypes);
+    let body = kdc_req_body(
+        KDC_OPTIONS,
+        Some(&cname),
+        realm,
+        &sname,
+        TILL,
+        nonce,
+        etypes,
+    );
 
     let mut fields = vec![
         explicit(1, &int(KRB_PVNO)),
@@ -231,8 +243,14 @@ fn parse_encrypted_data(wrapped: &[u8]) -> Result<EncryptedDataParsed, MsgError>
 }
 
 fn parse_as_rep(bytes: &[u8]) -> Result<AsRep, MsgError> {
+    parse_kdc_rep(bytes, application_tag(msg_type::AS_REP as u8))
+}
+
+/// Parse a KDC-REP (`[APPLICATION 11]` AS-REP or `[APPLICATION 13]` TGS-REP — same body shape),
+/// extracting the ticket and encrypted part.
+pub fn parse_kdc_rep(bytes: &[u8], app_tag: u8) -> Result<AsRep, MsgError> {
     let mut top = Der::new(bytes);
-    let mut app = top.enter(application_tag(msg_type::AS_REP as u8))?;
+    let mut app = top.enter(app_tag)?;
     let mut seq = app.enter(TAG_SEQUENCE)?;
     let mut ticket = None;
     let mut enc_part = None;
@@ -245,12 +263,12 @@ fn parse_as_rep(bytes: &[u8]) -> Result<AsRep, MsgError> {
         }
     }
     Ok(AsRep {
-        ticket: ticket.ok_or(MsgError::MissingField("AS-REP.ticket"))?,
-        enc_part: enc_part.ok_or(MsgError::MissingField("AS-REP.enc-part"))?,
+        ticket: ticket.ok_or(MsgError::MissingField("KDC-REP.ticket"))?,
+        enc_part: enc_part.ok_or(MsgError::MissingField("KDC-REP.enc-part"))?,
     })
 }
 
-fn parse_krb_error(bytes: &[u8]) -> Result<KrbError, MsgError> {
+pub fn parse_krb_error(bytes: &[u8]) -> Result<KrbError, MsgError> {
     let mut top = Der::new(bytes);
     let mut app = top.enter(application_tag(msg_type::KRB_ERROR as u8))?;
     let mut seq = app.enter(TAG_SEQUENCE)?;

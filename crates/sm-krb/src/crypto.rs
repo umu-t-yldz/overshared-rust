@@ -49,6 +49,13 @@ impl Etype {
             Etype::Aes256CtsHmacSha1_96 => 32,
         }
     }
+    /// The matching keyed-checksum type (`hmac-sha1-96-aes*`, RFC 3962) for an Authenticator cksum.
+    pub fn checksum_type(self) -> i32 {
+        match self {
+            Etype::Aes128CtsHmacSha1_96 => 15,
+            Etype::Aes256CtsHmacSha1_96 => 16,
+        }
+    }
     pub fn from_id(id: i32) -> Option<Etype> {
         match id {
             17 => Some(Etype::Aes128CtsHmacSha1_96),

@@ -8,7 +8,9 @@ pub mod asn1;
 pub mod client;
 pub mod crypto;
 pub mod messages;
+pub mod tgs;
 pub mod time;
 
-pub use client::{get_tgt, KrbError, Tgt};
+pub use client::{get_service_ticket, get_tgt, KrbError, Tgt};
 pub use crypto::{Etype, Key, KrbCryptoError};
+pub use tgs::ServiceTicket;
