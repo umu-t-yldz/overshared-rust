@@ -25,8 +25,11 @@ const KRB5_OID: [u64; 7] = [1, 2, 840, 113554, 1, 2, 2];
 const GSS_CKSUM_TYPE: i64 = 0x8003;
 /// AP-REQ Authenticator in the AP exchange is encrypted under this key usage.
 const AP_REQ_AUTHENTICATOR: u32 = 11;
-/// AP-options bit APOptions.mutual-required (bit 2, 0x20000000).
-const AP_OPTIONS_MUTUAL: [u8; 4] = [0x20, 0, 0, 0];
+/// AP-options: empty. We deliberately do NOT set MUTUAL-REQUIRED — with it, Windows returns an
+/// AP-REP carrying an *acceptor subkey* that becomes the GSS/SMB session key, which we'd then have
+/// to decrypt from the response. Empty ap-options makes the server use the ticket session key
+/// directly as the SMB2 session key (what impacket does), so signing matches without the AP-REP.
+const AP_OPTIONS_NONE: [u8; 4] = [0, 0, 0, 0];
 
 /// GSS context flags (RFC 2744). SMB requests mutual auth + replay/sequence + integrity/conf.
 pub mod gss_flag {
@@ -36,8 +39,11 @@ pub mod gss_flag {
     pub const SEQUENCE: u32 = 0x08;
     pub const CONF: u32 = 0x10;
     pub const INTEG: u32 = 0x20;
-    /// The default SMB set: mutual + replay + sequence + conf + integ (0x3E).
-    pub const SMB_DEFAULT: u32 = MUTUAL | REPLAY | SEQUENCE | CONF | INTEG;
+    /// The default SMB set: replay + sequence + conf + integ (0x3C) — deliberately WITHOUT
+    /// `MUTUAL`. The GSS mutual flag (like ap-options MUTUAL-REQUIRED) makes Windows run a two-leg
+    /// exchange and derive the session key from an acceptor subkey; omitting it keeps the exchange
+    /// one-shot with the ticket session key as the SMB2 session key.
+    pub const SMB_DEFAULT: u32 = REPLAY | SEQUENCE | CONF | INTEG;
 }
 
 /// The RFC 4121 §4.1.1 GSS checksum value: Lgth(4, LE)=16 ‖ channel-binding(16 zero bytes) ‖
@@ -81,7 +87,7 @@ fn build_ap_req(ticket_der: &[u8], enc_authenticator: &[u8], etype: i32) -> Vec<
         &sequence(&[
             explicit(0, &int(KRB_PVNO)),
             explicit(1, &int(14)),
-            explicit(2, &bit_string(&AP_OPTIONS_MUTUAL)),
+            explicit(2, &bit_string(&AP_OPTIONS_NONE)),
             explicit(3, ticket_der),
             explicit(
                 4,
@@ -190,7 +196,7 @@ mod tests {
         assert_eq!(v.len(), 24);
         assert_eq!(&v[0..4], &[0x10, 0, 0, 0]); // Bnd length 16
         assert_eq!(&v[4..20], &[0u8; 16]); // channel bindings
-        assert_eq!(&v[20..24], &0x3Eu32.to_le_bytes()); // flags
+        assert_eq!(&v[20..24], &0x3Cu32.to_le_bytes()); // flags (no MUTUAL)
     }
 
     #[test]

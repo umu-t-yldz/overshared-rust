@@ -11,7 +11,9 @@ tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", 
 sm-auth = { path = "../sm-auth" }
 
 # NTLMv2 is implemented natively with pure-Rust RustCrypto crates (no C/crypto build deps, so
-# the windows-gnu build stays toolchain-light). Kerberos will come via `sspi` behind a feature.
+# the windows-gnu build stays toolchain-light). Kerberos is the pure-Rust `sm-krb` crate (AS/TGS/
+# AP-REQ + SPNEGO), wired into SESSION_SETUP — not `sspi` (that would be Windows-only).
+sm-krb = { path = "../sm-krb" }
 md4 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"

@@ -1415,6 +1415,7 @@ dependencies = [
  "rc4",
  "sha2",
  "sm-auth",
+ "sm-krb",
  "thiserror 1.0.69",
  "tokio",
 ]

@@ -6,7 +6,8 @@
 //!
 //! Credential mapping handled here: `Password` (NT hash derived from the plaintext) and
 //! `NtlmHash` (pass-the-hash — the hash is used directly). `CurrentContext`/`Anonymous`/
-//! `Kerberos` return [`SessionError::Unsupported`] for now (Kerberos arrives via `sspi`).
+//! `Kerberos` are not handled by the NTLM [`authenticate`] path; Kerberos goes through
+//! [`authenticate_kerberos`], which takes a pure-Rust `sm-krb` SPNEGO token + session key.
 
 use sm_auth::Credential;
 
@@ -146,6 +147,67 @@ pub async fn authenticate(conn: &mut Connection, cred: &Credential) -> Result<()
         conn.enable_signing(ctx);
     }
 
+    Ok(())
+}
+
+/// Authenticate `conn` (already NEGOTIATEd) as the holder of a Kerberos service ticket: builds the
+/// SPNEGO AP-REQ blob and derives the SMB session key via `sm-krb`, then runs the single-leg
+/// SESSION_SETUP. The high-level entry point for Kerberos SMB auth (no password on the wire).
+pub async fn kerberos_login(
+    conn: &mut Connection,
+    tgt: &sm_krb::Tgt,
+    ticket: &sm_krb::ServiceTicket,
+) -> Result<()> {
+    let blob = sm_krb::spnego::build_spnego_ap_req(tgt, ticket, sm_krb::spnego::gss_flag::SMB_DEFAULT);
+    let key = sm_krb::spnego::smb_session_key(&ticket.session_key);
+    authenticate_kerberos(conn, &blob, key).await
+}
+
+/// Authenticate `conn` (already NEGOTIATEd) with a Kerberos SPNEGO `NegTokenInit` token (built by
+/// [`sm_krb::spnego::build_spnego_ap_req`]) and the matching 16-byte SMB session key (from
+/// [`sm_krb::spnego::smb_session_key`]). Unlike NTLM this is a single round-trip: the server
+/// returns STATUS_SUCCESS directly (the AP-REP in its response security buffer is not needed since
+/// we send no subkey). On success `conn.session_id`/`conn.session_key` are populated and signing
+/// (or encryption) is enabled, exactly as for the NTLM path.
+pub async fn authenticate_kerberos(
+    conn: &mut Connection,
+    spnego_token: &[u8],
+    smb_session_key: [u8; 16],
+) -> Result<()> {
+    let is_311 = conn.dialect == wire::dialect::SMB_3_1_1;
+    let server_signs = conn.server_security_mode
+        & (wire::security_mode::SIGNING_ENABLED | wire::security_mode::SIGNING_REQUIRED)
+        != 0;
+
+    let req = SessionSetupRequest {
+        security_mode: wire::security_mode::SIGNING_ENABLED as u8,
+        security_buffer: spnego_token,
+    };
+    let header = conn.request_header(Command::SessionSetup, 0); // new session: session_id is 0
+    let mut body = wire::Writer::new();
+    req.encode(&mut body);
+    // Fold the (unsigned) SESSION_SETUP request into the 3.1.1 preauth hash, like the NTLM final leg.
+    if is_311 {
+        conn.preauth_update_message(&header, body.as_slice());
+    }
+    conn.send(&header, body.as_slice()).await?;
+
+    let msg = conn.recv().await?;
+    let (status, session_id) = wire::peek_status_session(&msg)?;
+    conn.session_id = session_id;
+    if status != wire::status::SUCCESS {
+        return Err(classify(status));
+    }
+    conn.session_key = smb_session_key;
+
+    // Derive signing/encryption keys from the final preauth hash (NEGOTIATE + this SESSION_SETUP
+    // request); the SUCCESS response, as for NTLM, is not folded.
+    let preauth = conn.preauth_hash;
+    let ctx: &[u8] = if is_311 { &preauth } else { &[] };
+    let encrypted = conn.want_encryption && conn.enable_encryption(ctx);
+    if !encrypted && server_signs {
+        conn.enable_signing(ctx);
+    }
     Ok(())
 }
 
