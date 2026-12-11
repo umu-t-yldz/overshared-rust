@@ -284,6 +284,40 @@ fn load_password(cli: &Cli) -> anyhow::Result<Option<String>> {
     }
 }
 
+/// Acquire a Kerberos TGT for `--kerberos` from `--username`/`--password` against the realm
+/// (`--domain`) via the KDC (`--dc`, else `--target`). Returns a reusable [`KerberosAuth`] that
+/// mints a `cifs/<host>` ticket per target. The username is reduced to its bare account
+/// (`DOMAIN\user` / `user@REALM` both accepted).
+fn build_kerberos_auth(
+    cli: &Cli,
+    password: Option<&str>,
+) -> anyhow::Result<smb::pure::KerberosAuth> {
+    let realm = cli
+        .domain
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("--kerberos requires --domain (the Kerberos realm, e.g. lab.local)")
+        })?;
+    let user_raw = cli
+        .username
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--kerberos requires --username"))?;
+    let password =
+        password.ok_or_else(|| anyhow::anyhow!("--kerberos requires --password (to get a TGT)"))?;
+    let kdc = cli
+        .dc
+        .as_deref()
+        .or(cli.target.as_deref())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--kerberos requires --dc (the KDC) or --target"))?;
+    // Bare account name: drop a DOMAIN\ prefix or an @REALM suffix if present.
+    let user = user_raw.rsplit('\\').next().unwrap_or(user_raw);
+    let user = user.split('@').next().unwrap_or(user);
+    smb::pure::KerberosAuth::acquire(kdc, realm, user, password)
+}
+
 /// Parse the 16-byte NT/MD4 hash from `--nt-hash` (`LM:NT` or a bare 32-hex NT hash) for DPAPI
 /// pass-the-hash key derivation. Returns `None` for anything that is not a 16-byte hex value.
 fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
@@ -348,17 +382,34 @@ fn gather_smb(
 
     // 3. Enumerate shares + ACLs.
     let password = load_password(cli)?;
+    // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
+    // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
+    // drives both the enumerate and crawl paths via the pure-Rust backend.
+    let kerb: Option<smb::pure::KerberosAuth> = if cli.kerberos {
+        Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
+    } else {
+        None
+    };
     let creds = SmbCredentials {
         domain: cli.domain.clone(),
         username: cli.username.clone(),
-        password,
+        password: password.clone(),
         nt_hash: cli.nt_hash.clone(),
         force_pure: cli.pure,
     };
     // Decide, from the same routing as the enumerator, whether to crawl over the pure-Rust SMB
     // session (explicit creds / --pure) or fall back to the OS UNC layer (caller-context backends).
-    let pure_crawl_cred = smb::pure_crawl_credential(&creds).context("selecting crawl identity")?;
-    let enumerator = smb::make_enumerator(creds).context("selecting SMB backend")?;
+    // Kerberos crawls over its own ticket path, so it leaves this `None`.
+    let pure_crawl_cred = if kerb.is_some() {
+        None
+    } else {
+        smb::pure_crawl_credential(&creds).context("selecting crawl identity")?
+    };
+    let enumerator: Box<dyn smb::ShareEnumerator> = if let Some(ka) = &kerb {
+        Box::new(smb::pure::PureRustEnumerator::new_kerberos(ka.clone()))
+    } else {
+        smb::make_enumerator(creds).context("selecting SMB backend")?
+    };
     info!("SMB backend: {}", enumerator.backend_name());
 
     // Optional connection-rate throttle shared across all workers (0 = unlimited).
@@ -442,68 +493,74 @@ fn gather_smb(
         }
         let matcher = build_matcher(cli);
 
-        let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = match &pure_crawl_cred {
-            // Pure-Rust / pass-the-hash: walk and read each host's shares over the authenticated
-            // SMB session (as the remote identity), reading secret-candidate files in-session, then
-            // extract secrets from that host's bytes immediately so they can be checkpointed.
-            Some(cred) => {
-                use std::collections::BTreeMap;
-                let mut by_host: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-                for s in &shares {
-                    by_host
-                        .entry(s.computer.as_str())
-                        .or_default()
-                        .push(s.name.clone());
-                }
-                let groups: Vec<(String, Vec<String>)> = by_host
-                    .into_iter()
-                    .map(|(h, n)| (h.to_string(), n))
-                    .collect();
-                let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = pool.install(|| {
-                    groups
-                        .par_iter()
-                        .map(|(host, names)| {
-                            // Crawled in a previous run: reuse stored files + secrets, no connect.
-                            if let Some(cached) = crawl_ckpt.cached(host) {
-                                return cached;
-                            }
-                            limiter.acquire();
-                            match smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher) {
-                                Ok(f) => {
-                                    let s = scan_for_secrets(cli, pool, &f);
-                                    crawl_ckpt.record(host, &f, &s);
-                                    (f, s)
-                                }
-                                // A failed host is not recorded, so a resume retries it.
-                                Err(e) => {
-                                    warn!("{host}: crawl: {e}");
-                                    (Vec::new(), Vec::new())
-                                }
-                            }
-                        })
-                        .collect()
-                });
-                let mut files = Vec::new();
-                let mut secrets = Vec::new();
-                for (f, s) in per_host {
-                    files.extend(f);
-                    secrets.extend(s);
-                }
-                (files, secrets)
+        let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = if kerb.is_some()
+            || pure_crawl_cred.is_some()
+        {
+            // Pure-Rust session (Kerberos ticket, or NTLM credential / pass-the-hash): walk and
+            // read each host's shares over the authenticated SMB session (as the remote identity),
+            // reading secret-candidate files in-session, then extract secrets from that host's bytes
+            // immediately so they can be checkpointed.
+            use std::collections::BTreeMap;
+            let mut by_host: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for s in &shares {
+                by_host
+                    .entry(s.computer.as_str())
+                    .or_default()
+                    .push(s.name.clone());
             }
+            let groups: Vec<(String, Vec<String>)> = by_host
+                .into_iter()
+                .map(|(h, n)| (h.to_string(), n))
+                .collect();
+            let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = pool.install(|| {
+                groups
+                    .par_iter()
+                    .map(|(host, names)| {
+                        // Crawled in a previous run: reuse stored files + secrets, no connect.
+                        if let Some(cached) = crawl_ckpt.cached(host) {
+                            return cached;
+                        }
+                        limiter.acquire();
+                        let crawled = if let Some(ka) = &kerb {
+                            smb::pure::crawl_host_files_kerberos(host, ka, names, &ccfg, &matcher)
+                        } else {
+                            let cred = pure_crawl_cred.as_ref().expect("pure crawl credential");
+                            smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher)
+                        };
+                        match crawled {
+                            Ok(f) => {
+                                let s = scan_for_secrets(cli, pool, &f);
+                                crawl_ckpt.record(host, &f, &s);
+                                (f, s)
+                            }
+                            // A failed host is not recorded, so a resume retries it.
+                            Err(e) => {
+                                warn!("{host}: crawl: {e}");
+                                (Vec::new(), Vec::new())
+                            }
+                        }
+                    })
+                    .collect()
+            });
+            let mut files = Vec::new();
+            let mut secrets = Vec::new();
+            for (f, s) in per_host {
+                files.extend(f);
+                secrets.extend(s);
+            }
+            (files, secrets)
+        } else {
             // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer,
             // then extract secrets by reading from the UNC path on demand (no crawl checkpoint —
             // the live filesystem is re-read on resume, unlike the pure path's in-session bytes).
-            None => {
-                let files: Vec<FileEntry> = pool.install(|| {
-                    shares
-                        .par_iter()
-                        .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
-                        .collect()
-                });
-                let secrets = scan_for_secrets(cli, pool, &files);
-                (files, secrets)
-            }
+            let files: Vec<FileEntry> = pool.install(|| {
+                shares
+                    .par_iter()
+                    .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
+                    .collect()
+            });
+            let secrets = scan_for_secrets(cli, pool, &files);
+            (files, secrets)
         };
         let n_interesting = files.iter().filter(|f| f.interesting).count();
         info!(

@@ -158,7 +158,8 @@ pub async fn kerberos_login(
     tgt: &sm_krb::Tgt,
     ticket: &sm_krb::ServiceTicket,
 ) -> Result<()> {
-    let blob = sm_krb::spnego::build_spnego_ap_req(tgt, ticket, sm_krb::spnego::gss_flag::SMB_DEFAULT);
+    let blob =
+        sm_krb::spnego::build_spnego_ap_req(tgt, ticket, sm_krb::spnego::gss_flag::SMB_DEFAULT);
     let key = sm_krb::spnego::smb_session_key(&ticket.session_key);
     authenticate_kerberos(conn, &blob, key).await
 }

@@ -11,9 +11,40 @@ use crate::secrets::DEFAULT_MAX_SECRET_FILE;
 use crate::smb::ShareEnumerator;
 use sm_auth::Credential;
 use sm_secrets::Registry;
-use sm_smb::client::{crawl_host, enumerate_host, CrawledEntry, EnumeratedShare};
+use sm_smb::client::{
+    crawl_host, crawl_host_kerberos, enumerate_host, enumerate_host_kerberos, CrawledEntry,
+    EnumeratedShare,
+};
 use sm_smb::sd::{mask_to_right, well_known_name};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// A Kerberos identity for the pure-Rust backend: a TGT obtained once (one AS-REQ), reused to mint
+/// a `cifs/<host>` service ticket per target. Cheap to clone (the TGT is shared behind an `Arc`),
+/// so the same identity serves every worker thread.
+#[derive(Clone)]
+pub struct KerberosAuth {
+    tgt: Arc<sm_krb::Tgt>,
+    kdc: String,
+}
+
+impl KerberosAuth {
+    /// Acquire a TGT for `username`@`realm` from the KDC at `kdc` using a password (one AS-REQ).
+    pub fn acquire(kdc: &str, realm: &str, username: &str, password: &str) -> anyhow::Result<Self> {
+        let tgt = sm_krb::get_tgt(kdc, realm, username, password)
+            .map_err(|e| anyhow::anyhow!("Kerberos AS-REQ to {kdc} for {username}@{realm}: {e}"))?;
+        Ok(KerberosAuth {
+            tgt: Arc::new(tgt),
+            kdc: kdc.to_string(),
+        })
+    }
+
+    /// Request a `cifs/<host>` service ticket (one TGS-REQ). `host` must be the SPN FQDN.
+    fn service_ticket(&self, host: &str) -> anyhow::Result<sm_krb::ServiceTicket> {
+        sm_krb::get_service_ticket(&self.kdc, &self.tgt, &["cifs", host])
+            .map_err(|e| anyhow::anyhow!("Kerberos TGS-REQ for cifs/{host}: {e}"))
+    }
+}
 
 /// Last path component of a backslash/forward-slash relative path.
 fn base_name(rel: &str) -> &str {
@@ -75,6 +106,54 @@ pub fn crawl_host_files(
         .collect())
 }
 
+/// Like [`crawl_host_files`] but authenticates with Kerberos (no password on the SMB wire). `host`
+/// must be the SPN FQDN the `kerb` identity can get a `cifs/<host>` ticket for.
+pub fn crawl_host_files_kerberos(
+    host: &str,
+    kerb: &KerberosAuth,
+    share_names: &[String],
+    cfg: &CrawlConfig,
+    matcher: &InterestingMatcher,
+) -> anyhow::Result<Vec<FileEntry>> {
+    let targets: Vec<String> = share_names
+        .iter()
+        .filter(|s| !cfg.is_skipped(s))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reg = Registry::with_defaults();
+    let read_if = |_share: &str, rel: &str, size: u64| -> Option<usize> {
+        if size <= DEFAULT_MAX_SECRET_FILE && reg.wants_path(base_name(rel), rel) {
+            Some(size as usize)
+        } else {
+            None
+        }
+    };
+    let ticket = kerb.service_ticket(host)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("tokio runtime: {e}"))?;
+    let entries = rt
+        .block_on(crawl_host_kerberos(
+            host,
+            kerb.tgt.as_ref(),
+            &ticket,
+            Duration::from_secs(10),
+            &targets,
+            cfg.max_depth,
+            cfg.max_files_per_share,
+            read_if,
+        ))
+        .map_err(|e| anyhow::anyhow!("{host}: {e}"))?;
+    Ok(entries
+        .into_iter()
+        .map(|e| map_entry(host, e, matcher))
+        .collect())
+}
+
 /// Map a session [`CrawledEntry`] into the core [`FileEntry`], classifying interest by name and
 /// synthesizing a UNC-style display path (bytes, when present, are carried for secret parsing).
 fn map_entry(host: &str, e: CrawledEntry, matcher: &InterestingMatcher) -> FileEntry {
@@ -96,15 +175,30 @@ fn map_entry(host: &str, e: CrawledEntry, matcher: &InterestingMatcher) -> FileE
     }
 }
 
+/// How the pure-Rust enumerator authenticates: NTLM (password / pass-the-hash / anonymous) or
+/// Kerberos (ticket, no password on the wire).
+enum PureAuth {
+    Credential(Credential),
+    Kerberos(KerberosAuth),
+}
+
 pub struct PureRustEnumerator {
-    cred: Credential,
+    auth: PureAuth,
     connect_timeout: Duration,
 }
 
 impl PureRustEnumerator {
     pub fn new(cred: Credential) -> Self {
         PureRustEnumerator {
-            cred,
+            auth: PureAuth::Credential(cred),
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Build an enumerator that authenticates every host with Kerberos (no password on the wire).
+    pub fn new_kerberos(kerb: KerberosAuth) -> Self {
+        PureRustEnumerator {
+            auth: PureAuth::Kerberos(kerb),
             connect_timeout: Duration::from_secs(10),
         }
     }
@@ -116,14 +210,32 @@ impl ShareEnumerator for PureRustEnumerator {
             .enable_all()
             .build()
             .map_err(|e| anyhow::anyhow!("tokio runtime: {e}"))?;
-        let shares = rt
-            .block_on(enumerate_host(host, &self.cred, self.connect_timeout, true))
-            .map_err(|e| anyhow::anyhow!("{host}: {e}"))?;
+        let shares = match &self.auth {
+            PureAuth::Credential(cred) => rt
+                .block_on(enumerate_host(host, cred, self.connect_timeout, true))
+                .map_err(|e| anyhow::anyhow!("{host}: {e}"))?,
+            PureAuth::Kerberos(kerb) => {
+                // Mint the per-host service ticket synchronously (blocking TCP/88) before entering
+                // the async SMB runtime.
+                let ticket = kerb.service_ticket(host)?;
+                rt.block_on(enumerate_host_kerberos(
+                    host,
+                    kerb.tgt.as_ref(),
+                    &ticket,
+                    self.connect_timeout,
+                    true,
+                ))
+                .map_err(|e| anyhow::anyhow!("{host}: {e}"))?
+            }
+        };
         Ok(shares.into_iter().map(|s| map_share(host, s)).collect())
     }
 
     fn backend_name(&self) -> &'static str {
-        "pure-rust"
+        match &self.auth {
+            PureAuth::Kerberos(_) => "pure-rust (kerberos)",
+            PureAuth::Credential(_) => "pure-rust",
+        }
     }
 }
 

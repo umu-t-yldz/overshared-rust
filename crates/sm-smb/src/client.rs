@@ -33,23 +33,51 @@ pub async fn enumerate_host(
     connect_timeout: Duration,
     want_acls: bool,
 ) -> Result<Vec<EnumeratedShare>, SrvError> {
-    let mut conn = Connection::connect(host, connect_timeout)
-        .await
-        .map_err(SessionError::from)?;
-    conn.negotiate().await.map_err(SessionError::from)?;
+    let mut conn = connect_negotiate(host, connect_timeout).await?;
     session::authenticate(&mut conn, cred).await?;
+    enum_after_auth(&mut conn, host, want_acls).await
+}
 
+/// Like [`enumerate_host`] but authenticates with a Kerberos service ticket (no password on the
+/// wire). `ticket` must be for `cifs/<host-fqdn>`, and `host` must be that same FQDN.
+pub async fn enumerate_host_kerberos(
+    host: &str,
+    tgt: &sm_krb::Tgt,
+    ticket: &sm_krb::ServiceTicket,
+    connect_timeout: Duration,
+    want_acls: bool,
+) -> Result<Vec<EnumeratedShare>, SrvError> {
+    let mut conn = connect_negotiate(host, connect_timeout).await?;
+    session::kerberos_login(&mut conn, tgt, ticket).await?;
+    enum_after_auth(&mut conn, host, want_acls).await
+}
+
+/// Connect to `host` and run the SMB NEGOTIATE, returning the ready-to-authenticate connection.
+async fn connect_negotiate(
+    host: &str,
+    connect_timeout: Duration,
+) -> Result<Connection, SessionError> {
+    let mut conn = Connection::connect(host, connect_timeout).await?;
+    conn.negotiate().await?;
+    Ok(conn)
+}
+
+/// Shared post-authentication body: tree-connect IPC$, enumerate shares (+ DACLs + LSAT name
+/// resolution when `want_acls`), used by both the NTLM and Kerberos entry points.
+async fn enum_after_auth(
+    conn: &mut Connection,
+    host: &str,
+    want_acls: bool,
+) -> Result<Vec<EnumeratedShare>, SrvError> {
     let unc = format!("\\\\{host}\\IPC$");
-    let tree = ops::tree_connect(&mut conn, &unc).await?;
-    let cli = SrvsvcClient::open(&mut conn, tree.tree_id).await?;
+    let tree = ops::tree_connect(conn, &unc).await?;
+    let cli = SrvsvcClient::open(conn, tree.tree_id).await?;
 
-    let shares = cli.enum_shares(&mut conn).await?;
+    let shares = cli.enum_shares(conn).await?;
     let mut out = Vec::with_capacity(shares.len());
     for s in shares {
         let acls = if want_acls {
-            cli.share_dacl(&mut conn, &s.netname)
-                .await
-                .unwrap_or_default()
+            cli.share_dacl(conn, &s.netname).await.unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -61,16 +89,16 @@ pub async fn enumerate_host(
         });
     }
 
-    cli.close(&mut conn).await;
+    cli.close(conn).await;
 
     // Resolve the domain SIDs the static well-known table can't name (custom principals,
     // RID >= 1000) to DOMAIN\name via one batched LSAT lookup over the same IPC$ tree. Best-effort:
     // a non-DC host, a denied policy open, or any LSAT failure just leaves those ACEs as raw SIDs.
     if want_acls {
-        resolve_acl_names(&mut conn, tree.tree_id, &mut out).await;
+        resolve_acl_names(conn, tree.tree_id, &mut out).await;
     }
 
-    let _ = ops::tree_disconnect(&mut conn, tree.tree_id).await;
+    let _ = ops::tree_disconnect(conn, tree.tree_id).await;
     Ok(out)
 }
 
@@ -146,16 +174,63 @@ pub async fn crawl_host<F>(
 where
     F: Fn(&str, &str, u64) -> Option<usize>,
 {
-    let mut conn = Connection::connect(host, connect_timeout)
-        .await
-        .map_err(SessionError::from)?;
-    conn.negotiate().await.map_err(SessionError::from)?;
+    let mut conn = connect_negotiate(host, connect_timeout).await?;
     session::authenticate(&mut conn, cred).await?;
+    crawl_after_auth(
+        &mut conn,
+        host,
+        shares,
+        max_depth,
+        max_files_per_share,
+        read_if,
+    )
+    .await
+}
 
+/// Like [`crawl_host`] but authenticates with a Kerberos service ticket (no password on the wire).
+#[allow(clippy::too_many_arguments)]
+pub async fn crawl_host_kerberos<F>(
+    host: &str,
+    tgt: &sm_krb::Tgt,
+    ticket: &sm_krb::ServiceTicket,
+    connect_timeout: Duration,
+    shares: &[String],
+    max_depth: usize,
+    max_files_per_share: usize,
+    read_if: F,
+) -> Result<Vec<CrawledEntry>, SrvError>
+where
+    F: Fn(&str, &str, u64) -> Option<usize>,
+{
+    let mut conn = connect_negotiate(host, connect_timeout).await?;
+    session::kerberos_login(&mut conn, tgt, ticket).await?;
+    crawl_after_auth(
+        &mut conn,
+        host,
+        shares,
+        max_depth,
+        max_files_per_share,
+        read_if,
+    )
+    .await
+}
+
+/// Shared post-authentication crawl body, used by both the NTLM and Kerberos entry points.
+async fn crawl_after_auth<F>(
+    conn: &mut Connection,
+    host: &str,
+    shares: &[String],
+    max_depth: usize,
+    max_files_per_share: usize,
+    read_if: F,
+) -> Result<Vec<CrawledEntry>, SrvError>
+where
+    F: Fn(&str, &str, u64) -> Option<usize>,
+{
     let mut out = Vec::new();
     for share in shares {
         let unc = format!("\\\\{host}\\{share}");
-        let tree = match ops::tree_connect(&mut conn, &unc).await {
+        let tree = match ops::tree_connect(conn, &unc).await {
             Ok(t) => t,
             Err(_) => continue, // identity has no access to this share
         };
@@ -164,7 +239,7 @@ where
         let mut stack = vec![(String::new(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             let dir_fid = match ops::open(
-                &mut conn,
+                conn,
                 tree.tree_id,
                 &dir,
                 wire::create::FILE_LIST_DIRECTORY | wire::create::FILE_READ_ATTRIBUTES,
@@ -175,8 +250,8 @@ where
                 Ok(f) => f,
                 Err(_) => continue,
             };
-            let entries = ops::list_directory(&mut conn, tree.tree_id, dir_fid).await;
-            let _ = ops::close(&mut conn, tree.tree_id, dir_fid).await;
+            let entries = ops::list_directory(conn, tree.tree_id, dir_fid).await;
+            let _ = ops::close(conn, tree.tree_id, dir_fid).await;
             let Ok(entries) = entries else { continue };
 
             for e in entries {
@@ -201,9 +276,7 @@ where
                     }
                     files_seen += 1;
                     let content = match read_if(share, &rel, e.size) {
-                        Some(cap) => ops::read_file(&mut conn, tree.tree_id, &rel, cap)
-                            .await
-                            .ok(),
+                        Some(cap) => ops::read_file(conn, tree.tree_id, &rel, cap).await.ok(),
                         None => None,
                     };
                     out.push(CrawledEntry {
@@ -216,7 +289,7 @@ where
                 }
             }
         }
-        let _ = ops::tree_disconnect(&mut conn, tree.tree_id).await;
+        let _ = ops::tree_disconnect(conn, tree.tree_id).await;
     }
     Ok(out)
 }

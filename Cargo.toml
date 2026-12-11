@@ -37,6 +37,8 @@ sm-secrets = { path = "crates/sm-secrets" }
 # Credential model + pure-Rust SMB2/3 client (remote auth, pass-the-hash, cross-platform).
 sm-auth = { path = "crates/sm-auth" }
 sm-smb = { path = "crates/sm-smb" }
+# Pure-Rust Kerberos (AS/TGS/AP-REQ + SPNEGO) for passwordless `--kerberos` SMB auth.
+sm-krb = { path = "crates/sm-krb" }
 # Small runtime to drive the async pure-Rust SMB client from the sync enumerator trait.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 

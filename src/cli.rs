@@ -54,6 +54,12 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub pure: bool,
 
+    /// Authenticate with pure-Rust Kerberos instead of NTLM (no password on the SMB wire). Needs
+    /// `--username`/`--password` + `--domain` (the realm); the KDC is `--dc` or the target. Targets
+    /// must be reachable by the SPN hostname (e.g. host.domain), not a bare IP.
+    #[arg(long, default_value_t = false)]
+    pub kerberos: bool,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]
