@@ -72,6 +72,13 @@ pub struct Cli {
     #[arg(long, value_name = "HEX")]
     pub aes_key: Option<String>,
 
+    /// Kerberoast: LDAP-enumerate domain accounts with an SPN, request a service ticket for each,
+    /// and write the crackable `$krb5tgs$` hashes (hashcat/john) to `<output>/kerberoast.txt`
+    /// instead of running a share scan. Needs `--dc` + `--domain` and Kerberos auth material
+    /// (`--password`, `--ticket`, or `--aes-key`); `--username`/`--password` also bind LDAP.
+    #[arg(long, default_value_t = false)]
+    pub kerberoast: bool,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]

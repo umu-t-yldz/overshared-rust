@@ -27,27 +27,8 @@ pub fn discover_computers(
     password: Option<&str>,
     tls: LdapTls,
 ) -> anyhow::Result<Vec<Computer>> {
-    let base = match (base_dn, domain) {
-        (Some(b), _) => b.to_string(),
-        (None, Some(d)) => base_dn_from_domain(d),
-        (None, None) => {
-            anyhow::bail!("LDAP discovery requires either --domain or an explicit base DN")
-        }
-    };
-
-    let url = ldap_url(dc, tls.ldaps);
-    let settings = LdapConnSettings::new().set_no_tls_verify(tls.ldaps && tls.insecure);
-    let mut ldap = LdapConn::with_settings(settings, &url)?;
-
-    match (username, password) {
-        (Some(u), Some(p)) => {
-            ldap.simple_bind(u, p)?.success()?;
-        }
-        _ => {
-            // Best-effort anonymous bind; ignore failures and try the search anyway.
-            let _ = ldap.simple_bind("", "");
-        }
-    }
+    let base = resolve_base(base_dn, domain)?;
+    let mut ldap = connect_and_bind(dc, tls, username, password)?;
 
     let filter = "(objectCategory=computer)";
     let attrs = vec!["dNSHostName", "cn", "operatingSystem"];
@@ -75,6 +56,89 @@ pub fn discover_computers(
 
     let _ = ldap.unbind();
     Ok(out)
+}
+
+/// A domain account that has one or more SPNs (a Kerberoasting candidate).
+#[derive(Debug, Clone)]
+pub struct SpnAccount {
+    pub sam_account_name: String,
+    pub spns: Vec<String>,
+}
+
+/// Enumerate user accounts (not machine accounts) that have a `servicePrincipalName` — the
+/// Kerberoasting target set. Uses the same credentialed/anonymous bind as [`discover_computers`];
+/// a modern DC only returns SPNs to an authenticated bind (supply `--username`/`--password`, and
+/// `--ldaps` on a hardened DC that refuses a plaintext 389 simple bind).
+pub fn discover_spn_accounts(
+    dc: &str,
+    domain: Option<&str>,
+    base_dn: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+    tls: LdapTls,
+) -> anyhow::Result<Vec<SpnAccount>> {
+    let base = resolve_base(base_dn, domain)?;
+    let mut ldap = connect_and_bind(dc, tls, username, password)?;
+
+    // samAccountType 805306368 (0x30000000) = normal user account; this excludes machine accounts
+    // (whose 120-char random passwords are not crackable).
+    let filter = "(&(samAccountType=805306368)(servicePrincipalName=*))";
+    let attrs = vec!["sAMAccountName", "servicePrincipalName"];
+    let (entries, _res) = ldap
+        .search(&base, Scope::Subtree, filter, attrs)?
+        .success()?;
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let e = SearchEntry::construct(entry);
+        let sam = first_attr(&e, "sAMAccountName").unwrap_or_default();
+        let spns = e
+            .attrs
+            .get("servicePrincipalName")
+            .cloned()
+            .unwrap_or_default();
+        if sam.is_empty() || spns.is_empty() {
+            continue;
+        }
+        out.push(SpnAccount {
+            sam_account_name: sam,
+            spns,
+        });
+    }
+
+    let _ = ldap.unbind();
+    Ok(out)
+}
+
+fn resolve_base(base_dn: Option<&str>, domain: Option<&str>) -> anyhow::Result<String> {
+    match (base_dn, domain) {
+        (Some(b), _) => Ok(b.to_string()),
+        (None, Some(d)) => Ok(base_dn_from_domain(d)),
+        (None, None) => {
+            anyhow::bail!("LDAP discovery requires either --domain or an explicit base DN")
+        }
+    }
+}
+
+fn connect_and_bind(
+    dc: &str,
+    tls: LdapTls,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> anyhow::Result<LdapConn> {
+    let url = ldap_url(dc, tls.ldaps);
+    let settings = LdapConnSettings::new().set_no_tls_verify(tls.ldaps && tls.insecure);
+    let mut ldap = LdapConn::with_settings(settings, &url)?;
+    match (username, password) {
+        (Some(u), Some(p)) => {
+            ldap.simple_bind(u, p)?.success()?;
+        }
+        _ => {
+            // Best-effort anonymous bind; ignore failures and try the search anyway.
+            let _ = ldap.simple_bind("", "");
+        }
+    }
+    Ok(ldap)
 }
 
 fn first_attr(entry: &SearchEntry, key: &str) -> Option<String> {

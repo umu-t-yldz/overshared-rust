@@ -70,6 +70,19 @@ impl KerberosAuth {
         sm_krb::get_service_ticket(&self.kdc, &self.tgt, &["cifs", host])
             .map_err(|e| anyhow::anyhow!("Kerberos TGS-REQ for cifs/{host}: {e}"))
     }
+
+    /// Request a service ticket for an arbitrary SPN (e.g. `MSSQLSvc/db.lab.local:1433`), splitting
+    /// it into Kerberos name components on `/`. Used for Kerberoasting.
+    pub fn ticket_for_spn(&self, spn: &str) -> anyhow::Result<sm_krb::ServiceTicket> {
+        let parts: Vec<&str> = spn.split('/').collect();
+        sm_krb::get_service_ticket(&self.kdc, &self.tgt, &parts)
+            .map_err(|e| anyhow::anyhow!("Kerberos TGS-REQ for {spn}: {e}"))
+    }
+
+    /// The realm of the underlying TGT (the hash's realm field for Kerberoasting).
+    pub fn realm(&self) -> &str {
+        &self.tgt.realm
+    }
 }
 
 /// Last path component of a backslash/forward-slash relative path.
