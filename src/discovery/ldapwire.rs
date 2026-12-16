@@ -168,6 +168,156 @@ pub fn filter_extensible(
     tlv(context(9), &inner)
 }
 
+/// A backend-independent LDAP filter, built once per query then rendered either to a BER TLV (for
+/// the pure-Rust LdapTcp search) or to an RFC 4515 string (for the ldap3 path), so a query is
+/// written once and cannot drift between the two encodings.
+#[derive(Clone, Debug)]
+pub enum Filter {
+    /// (attr=value)
+    Equality(String, Vec<u8>),
+    /// (attr=*)
+    Present(String),
+    /// (&(..)(..))
+    And(Vec<Filter>),
+    /// (|(..)(..))
+    Or(Vec<Filter>),
+    /// (!(..))
+    Not(Box<Filter>),
+    /// (attr:1.2.840.113556.1.4.803:=bits), the LDAP_MATCHING_RULE_BIT_AND bitwise match on UAC etc.
+    BitAnd(String, u32),
+}
+
+impl Filter {
+    pub fn eq(attr: &str, value: impl AsRef<[u8]>) -> Filter {
+        Filter::Equality(attr.to_string(), value.as_ref().to_vec())
+    }
+    pub fn present(attr: &str) -> Filter {
+        Filter::Present(attr.to_string())
+    }
+    pub fn and(parts: Vec<Filter>) -> Filter {
+        Filter::And(parts)
+    }
+    pub fn or(parts: Vec<Filter>) -> Filter {
+        Filter::Or(parts)
+    }
+    pub fn negate(inner: Filter) -> Filter {
+        Filter::Not(Box::new(inner))
+    }
+    pub fn bit_and(attr: &str, bits: u32) -> Filter {
+        Filter::BitAnd(attr.to_string(), bits)
+    }
+
+    /// Encode to a BER TLV accepted by LdapTcp::search.
+    pub fn to_ber(&self) -> Vec<u8> {
+        match self {
+            Filter::Equality(a, v) => filter_equality(a, v),
+            Filter::Present(a) => filter_present(a),
+            Filter::And(parts) => filter_and(&parts.iter().map(Filter::to_ber).collect::<Vec<_>>()),
+            Filter::Or(parts) => filter_or(&parts.iter().map(Filter::to_ber).collect::<Vec<_>>()),
+            Filter::Not(inner) => filter_not(&inner.to_ber()),
+            Filter::BitAnd(a, bits) => filter_extensible(
+                Some("1.2.840.113556.1.4.803"),
+                Some(a),
+                bits.to_string().as_bytes(),
+            ),
+        }
+    }
+
+    /// Render to an RFC 4515 filter string for ldap3.
+    pub fn to_ldap3_string(&self) -> String {
+        match self {
+            Filter::Equality(a, v) => format!("({}={})", a, escape_assertion(v)),
+            Filter::Present(a) => format!("({a}=*)"),
+            Filter::And(parts) => format!(
+                "(&{})",
+                parts
+                    .iter()
+                    .map(Filter::to_ldap3_string)
+                    .collect::<String>()
+            ),
+            Filter::Or(parts) => format!(
+                "(|{})",
+                parts
+                    .iter()
+                    .map(Filter::to_ldap3_string)
+                    .collect::<String>()
+            ),
+            Filter::Not(inner) => format!("(!{})", inner.to_ldap3_string()),
+            Filter::BitAnd(a, bits) => format!("({a}:1.2.840.113556.1.4.803:={bits})"),
+        }
+    }
+}
+
+/// RFC 4515 section 3 escaping of an assertion value (also hex-escapes non-printable bytes).
+fn escape_assertion(v: &[u8]) -> String {
+    let mut s = String::with_capacity(v.len());
+    for &b in v {
+        match b {
+            b'*' | b'(' | b')' | b'\\' | 0 => s.push_str(&format!("\\{b:02x}")),
+            0x20..=0x7e => s.push(b as char),
+            _ => s.push_str(&format!("\\{b:02x}")),
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn to_ber_matches_primitive_builders() {
+        assert_eq!(
+            Filter::eq("cn", "bob").to_ber(),
+            filter_equality("cn", b"bob")
+        );
+        assert_eq!(Filter::present("cn").to_ber(), filter_present("cn"));
+        let and = Filter::and(vec![Filter::present("a"), Filter::eq("b", "c")]);
+        assert_eq!(
+            and.to_ber(),
+            filter_and(&[filter_present("a"), filter_equality("b", b"c")])
+        );
+        assert_eq!(
+            Filter::negate(Filter::present("x")).to_ber(),
+            filter_not(&filter_present("x"))
+        );
+        assert_eq!(
+            Filter::bit_and("userAccountControl", 2).to_ber(),
+            filter_extensible(
+                Some("1.2.840.113556.1.4.803"),
+                Some("userAccountControl"),
+                b"2"
+            )
+        );
+    }
+
+    #[test]
+    fn to_ldap3_string_renders_rfc4515() {
+        assert_eq!(Filter::eq("cn", "bob").to_ldap3_string(), "(cn=bob)");
+        assert_eq!(Filter::present("cn").to_ldap3_string(), "(cn=*)");
+        assert_eq!(
+            Filter::and(vec![
+                Filter::eq("a", "1"),
+                Filter::negate(Filter::eq("b", "2"))
+            ])
+            .to_ldap3_string(),
+            "(&(a=1)(!(b=2)))"
+        );
+        assert_eq!(
+            Filter::bit_and("userAccountControl", 0x40_0000).to_ldap3_string(),
+            "(userAccountControl:1.2.840.113556.1.4.803:=4194304)"
+        );
+    }
+
+    #[test]
+    fn escape_assertion_escapes_special_bytes() {
+        assert_eq!(
+            Filter::eq("cn", "a*b(c)").to_ldap3_string(),
+            "(cn=a\\2ab\\28c\\29)"
+        );
+    }
+}
+
 // ---- parsers --------------------------------------------------------------------------------
 
 /// A parsed LDAPMessage: the message id and its protocol-op (APPLICATION tag + content slice).
