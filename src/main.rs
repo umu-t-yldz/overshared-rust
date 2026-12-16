@@ -37,6 +37,10 @@ fn main() -> anyhow::Result<()> {
     if cli.asrep_roast {
         return run_asrep_roast(&cli);
     }
+    // Delegation discovery: enumerate accounts configured for Kerberos delegation.
+    if cli.delegation {
+        return run_delegation(&cli);
+    }
 
     let started = now();
 
@@ -440,6 +444,78 @@ fn run_kerberoast(cli: &Cli) -> anyhow::Result<()> {
     );
     for h in &hashes {
         println!("{h}");
+    }
+    Ok(())
+}
+
+/// Delegation discovery mode: LDAP-enumerate accounts configured for Kerberos delegation and write
+/// them to `<output>/delegation.txt` (also echoed to stdout, one `name<TAB>kind<TAB>targets` row).
+fn run_delegation(cli: &Cli) -> anyhow::Result<()> {
+    let dc = cli
+        .dc
+        .as_deref()
+        .or(cli.target.as_deref())
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--delegation requires --dc (the domain controller)"))?;
+    if cli.domain.as_deref().filter(|d| !d.is_empty()).is_none() {
+        anyhow::bail!("--delegation requires --domain (the AD domain)");
+    }
+    let password = load_password(cli)?;
+
+    let accounts = discovery::ldap::discover_delegation(
+        dc,
+        cli.domain.as_deref(),
+        cli.base_dn.as_deref(),
+        cli.username.as_deref(),
+        password.as_deref(),
+        discovery::ldap::LdapTls {
+            ldaps: cli.ldaps,
+            insecure: cli.ldap_insecure,
+        },
+    )
+    .context("LDAP delegation enumeration")?;
+    info!(
+        "delegation: {} account(s) configured for delegation",
+        accounts.len()
+    );
+
+    let mut lines = Vec::new();
+    for a in &accounts {
+        let targets = a.targets.join(",");
+        info!(
+            "delegation: {} ({}){}",
+            a.sam_account_name,
+            a.kind.label(),
+            if targets.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {targets}")
+            }
+        );
+        lines.push(format!(
+            "{}\t{}\t{}",
+            a.sam_account_name,
+            a.kind.label(),
+            targets
+        ));
+    }
+
+    std::fs::create_dir_all(&cli.output)
+        .with_context(|| format!("creating {}", cli.output.display()))?;
+    let path = cli.output.join("delegation.txt");
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    info!(
+        "delegation: wrote {} row(s) to {}",
+        lines.len(),
+        path.display()
+    );
+    for l in &lines {
+        println!("{l}");
     }
     Ok(())
 }

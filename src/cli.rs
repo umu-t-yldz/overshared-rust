@@ -93,6 +93,13 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub userlist: Option<PathBuf>,
 
+    /// Kerberos delegation discovery: LDAP-enumerate accounts configured for unconstrained,
+    /// constrained (± protocol transition), or resource-based (RBCD) delegation — a top AD
+    /// privilege-escalation surface — and write them to `<output>/delegation.txt` instead of a
+    /// share scan. Needs `--dc` + `--domain` and an LDAP bind (`--username`/`--password`, `--ldaps`).
+    #[arg(long, default_value_t = false)]
+    pub delegation: bool,
+
     /// Offline mode: crawl a local directory (a mounted/copied share) instead of connecting over
     /// SMB. Runs the full secrets + insights + report pipeline with no network.
     #[arg(long)]
