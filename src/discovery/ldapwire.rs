@@ -76,6 +76,15 @@ pub fn bind_request_sasl(mechanism: &str, credentials: Option<&[u8]>) -> Vec<u8>
     application(0, &fields)
 }
 
+/// bindRequest [APPLICATION 0] SEQUENCE { version INTEGER (3), name LDAPDN, simple [0] OCTET STRING }:
+/// a classic simple bind (used for anonymous rootDSE reads and plaintext testing).
+pub fn bind_request_simple(dn: &str, password: &str) -> Vec<u8> {
+    let mut fields = int(3);
+    fields.extend_from_slice(&octet_string(dn.as_bytes()));
+    fields.extend_from_slice(&tlv(ctx_prim(0), password.as_bytes()));
+    application(0, &fields)
+}
+
 /// searchRequest [APPLICATION 3] SEQUENCE { baseObject LDAPDN, scope ENUMERATED,
 /// derefAliases ENUMERATED (neverDerefAliases), sizeLimit INTEGER, timeLimit INTEGER,
 /// typesOnly BOOLEAN (false), filter Filter, attributes SEQUENCE OF LDAPString }.
