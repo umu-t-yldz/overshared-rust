@@ -1,6 +1,7 @@
 //! Target discovery: Active Directory (LDAP) and host-list sources, plus TCP/445 filtering.
 
 pub mod ldap;
+pub mod ldapwire;
 pub mod ports;
 
 use crate::model::Computer;
