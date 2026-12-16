@@ -5,6 +5,7 @@
 //! and SMB/LDAP wire-up) build on it. No C/crypto build dependencies.
 
 pub mod asn1;
+pub mod ccache;
 pub mod client;
 pub mod crypto;
 pub mod gss;
@@ -15,6 +16,7 @@ pub mod spnego;
 pub mod tgs;
 pub mod time;
 
+pub use ccache::{parse as parse_ccache, Ccache, CcacheError};
 pub use client::{
     as_rep_roast, derive_user_key, get_service_ticket, get_tgt, get_tgt_with_key, KrbError, Tgt,
 };
