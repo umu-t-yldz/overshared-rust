@@ -7,6 +7,7 @@
 pub mod asn1;
 pub mod client;
 pub mod crypto;
+pub mod gss;
 pub mod kirbi;
 pub mod messages;
 pub mod roast;
