@@ -28,7 +28,7 @@ pub fn discover_computers(
     tls: LdapTls,
 ) -> anyhow::Result<Vec<Computer>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, tls, username, password)?;
+    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
 
     let filter = "(objectCategory=computer)";
     let attrs = vec!["dNSHostName", "cn", "operatingSystem"];
@@ -78,7 +78,7 @@ pub fn discover_spn_accounts(
     tls: LdapTls,
 ) -> anyhow::Result<Vec<SpnAccount>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, tls, username, password)?;
+    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
 
     // samAccountType 805306368 (0x30000000) = normal user account; this excludes machine accounts
     // (whose 120-char random passwords are not crackable).
@@ -122,7 +122,7 @@ pub fn discover_no_preauth_accounts(
     tls: LdapTls,
 ) -> anyhow::Result<Vec<String>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, tls, username, password)?;
+    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
 
     let filter =
         "(&(samAccountType=805306368)(userAccountControl:1.2.840.113556.1.4.803:=4194304))";
@@ -156,6 +156,7 @@ fn resolve_base(base_dn: Option<&str>, domain: Option<&str>) -> anyhow::Result<S
 
 fn connect_and_bind(
     dc: &str,
+    domain: Option<&str>,
     tls: LdapTls,
     username: Option<&str>,
     password: Option<&str>,
@@ -165,7 +166,8 @@ fn connect_and_bind(
     let mut ldap = LdapConn::with_settings(settings, &url)?;
     match (username, password) {
         (Some(u), Some(p)) => {
-            ldap.simple_bind(u, p)?.success()?;
+            let bind = bind_name(u, domain);
+            ldap.simple_bind(&bind, p)?.success()?;
         }
         _ => {
             // Best-effort anonymous bind; ignore failures and try the search anyway.
@@ -173,6 +175,19 @@ fn connect_and_bind(
         }
     }
     Ok(ldap)
+}
+
+/// AD simple bind wants a UPN (`user@domain`) or `DOMAIN\user`, not a bare sAMAccountName (which
+/// yields `invalidCredentials`). Build a UPN from a bare name + `--domain`; pass through a name that
+/// already carries a domain (`@` or `\`), or when no domain is known.
+fn bind_name(username: &str, domain: Option<&str>) -> String {
+    if username.contains('@') || username.contains('\\') {
+        return username.to_string();
+    }
+    match domain.filter(|d| !d.is_empty()) {
+        Some(d) => format!("{username}@{d}"),
+        None => username.to_string(),
+    }
 }
 
 fn first_attr(entry: &SearchEntry, key: &str) -> Option<String> {
@@ -196,6 +211,27 @@ mod tests {
             ldap_url("192.168.30.141", true),
             "ldaps://192.168.30.141:636"
         );
+    }
+
+    #[test]
+    fn bind_name_builds_upn_from_bare_user() {
+        // Bare sAMAccountName + domain → UPN (AD simple bind rejects a bare name).
+        assert_eq!(
+            bind_name("smlab_da", Some("lab.local")),
+            "smlab_da@lab.local"
+        );
+        // Already-qualified names pass through unchanged.
+        assert_eq!(
+            bind_name("smlab_da@lab.local", Some("lab.local")),
+            "smlab_da@lab.local"
+        );
+        assert_eq!(
+            bind_name("LAB\\smlab_da", Some("lab.local")),
+            "LAB\\smlab_da"
+        );
+        // No domain → leave the bare name as-is.
+        assert_eq!(bind_name("smlab_da", None), "smlab_da");
+        assert_eq!(bind_name("smlab_da", Some("")), "smlab_da");
     }
 
     #[test]
