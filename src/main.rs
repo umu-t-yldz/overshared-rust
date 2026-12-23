@@ -382,6 +382,21 @@ fn parse_aes_key(hex: &str) -> anyhow::Result<sm_krb::Key> {
 /// Kerberoast mode: LDAP-enumerate accounts with an SPN, request a service ticket for each with the
 /// Kerberos TGT, extract the crackable `$krb5tgs$` hash, and write them to `<output>/kerberoast.txt`
 /// (also echoed to stdout). Runs instead of the share scan.
+/// Choose the LDAP discovery transport from the CLI flags: a pure-Rust Kerberos GSS-SPNEGO sealed
+/// bind over 389 when `--ldap-seal` is set, else the `ldap3` backend (plaintext 389 or `--ldaps`).
+fn discovery_transport(cli: &Cli) -> discovery::ldap::DiscoveryTransport {
+    if cli.ldap_seal {
+        discovery::ldap::DiscoveryTransport::GssSeal
+    } else {
+        discovery::ldap::DiscoveryTransport::Ldap3 {
+            tls: discovery::ldap::LdapTls {
+                ldaps: cli.ldaps,
+                insecure: cli.ldap_insecure,
+            },
+        }
+    }
+}
+
 fn run_kerberoast(cli: &Cli) -> anyhow::Result<()> {
     let dc = cli
         .dc
@@ -403,10 +418,7 @@ fn run_kerberoast(cli: &Cli) -> anyhow::Result<()> {
         cli.base_dn.as_deref(),
         cli.username.as_deref(),
         password.as_deref(),
-        discovery::ldap::LdapTls {
-            ldaps: cli.ldaps,
-            insecure: cli.ldap_insecure,
-        },
+        discovery_transport(cli),
     )
     .context("LDAP SPN enumeration")?;
     info!("kerberoast: {} account(s) with an SPN", accounts.len());
@@ -468,10 +480,7 @@ fn run_delegation(cli: &Cli) -> anyhow::Result<()> {
         cli.base_dn.as_deref(),
         cli.username.as_deref(),
         password.as_deref(),
-        discovery::ldap::LdapTls {
-            ldaps: cli.ldaps,
-            insecure: cli.ldap_insecure,
-        },
+        discovery_transport(cli),
     )
     .context("LDAP delegation enumeration")?;
     info!(
@@ -567,10 +576,7 @@ fn run_asrep_roast(cli: &Cli) -> anyhow::Result<()> {
             cli.base_dn.as_deref(),
             cli.username.as_deref(),
             password.as_deref(),
-            discovery::ldap::LdapTls {
-                ldaps: cli.ldaps,
-                insecure: cli.ldap_insecure,
-            },
+            discovery_transport(cli),
         )
         .context("LDAP pre-auth-disabled enumeration")?;
         info!(
@@ -651,10 +657,7 @@ fn gather_smb(
             cli.base_dn.as_deref(),
             cli.username.as_deref(),
             cli.password.as_deref(),
-            discovery::ldap::LdapTls {
-                ldaps: cli.ldaps,
-                insecure: cli.ldap_insecure,
-            },
+            discovery_transport(cli),
         )
         .context("AD computer discovery")?
     } else {

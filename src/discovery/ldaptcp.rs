@@ -283,6 +283,22 @@ impl LdapTcp {
         c.bind_gss_spnego(&token, st.session_key, true)?;
         Ok(c)
     }
+
+    /// Read the rootDSE `dnsHostName` over an anonymous plaintext-389 bind — used to resolve the
+    /// DC's FQDN for the `ldap/<fqdn>` SPN when `--dc` was given as an IP. `None` if absent.
+    pub fn dc_fqdn(dc_addr: &str, timeout: Duration) -> anyhow::Result<Option<String>> {
+        let mut c = LdapTcp::connect(dc_addr, 389, timeout)?;
+        c.bind_anonymous()?;
+        let entries = c.search(
+            "",
+            0,
+            1,
+            &ldapwire::filter_present("objectClass"),
+            &["dnsHostName"],
+        )?;
+        c.unbind();
+        Ok(entries.first().and_then(|e| e.first("dnsHostName")))
+    }
 }
 
 #[cfg(test)]

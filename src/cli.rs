@@ -34,6 +34,13 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub ldap_insecure: bool,
 
+    /// Bind LDAP discovery with a pure-Rust Kerberos GSS-SPNEGO sign+seal over plaintext 389 — no
+    /// LDAPS / server certificate needed, where a hardened DC otherwise refuses an unsigned 389
+    /// bind. Requires `--username` + `--password` + `--domain` (+ `--dc`); applies to AD computer
+    /// discovery and the `--kerberoast` / `--asrep-roast` / `--delegation` enumerations.
+    #[arg(long, default_value_t = false)]
+    pub ldap_seal: bool,
+
     /// Username for LDAP/SMB authentication.
     #[arg(long, short = 'u')]
     pub username: Option<String>,

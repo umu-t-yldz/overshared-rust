@@ -4,9 +4,12 @@
 //! *unsigned* simple bind on 389 (`strongerAuthRequired`), so credentialed discovery against a
 //! hardened DC needs `--ldaps` (TLS on 636). Kerberos/GSSAPI sign+seal binds remain future work.
 
+use super::ldaptcp::LdapTcp;
+use super::ldapwire::Filter;
 use crate::model::Computer;
 use crate::util::base_dn_from_domain;
 use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
+use std::time::Duration;
 
 /// How to connect for discovery: plaintext 389 or LDAPS 636 (optionally accepting an untrusted
 /// server certificate, for lab / internal-CA DCs).
@@ -14,6 +17,160 @@ use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
 pub struct LdapTls {
     pub ldaps: bool,
     pub insecure: bool,
+}
+
+/// How discovery binds to the DC. `Ldap3` is the `ldap3` backend (plaintext 389 or LDAPS 636);
+/// `GssSeal` is the pure-Rust Kerberos GSS-SPNEGO sign+seal bind over plaintext 389 (no LDAPS /
+/// server certificate needed), which requires `--username`/`--password` + `--domain`.
+#[derive(Debug, Clone, Copy)]
+pub enum DiscoveryTransport {
+    Ldap3 { tls: LdapTls },
+    GssSeal,
+}
+
+/// LDAP `wholeSubtree` scope on the wire (RFC 4511 scope ENUMERATED).
+const SCOPE_SUBTREE: u8 = 2;
+/// Connect/read timeout for the GSS-sealed transport.
+const GSS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A backend-agnostic search result entry: attribute name → raw values, with string views decoded
+/// UTF-8-lossy on demand. Mirrors `ldapwire::SearchEntry`'s accessors so the discovery logic is
+/// identical whether the rows came from `ldap3` or the sealed `LdapTcp` path.
+#[derive(Default)]
+struct Entry {
+    attributes: Vec<(String, Vec<Vec<u8>>)>,
+}
+
+impl Entry {
+    fn values(&self, name: &str) -> Vec<String> {
+        self.attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, vals)| {
+                vals.iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn first(&self, name: &str) -> Option<String> {
+        self.values(name).into_iter().next()
+    }
+    fn first_raw(&self, name: &str) -> Option<&[u8]> {
+        self.attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, vals)| vals.first())
+            .map(|v| v.as_slice())
+    }
+}
+
+/// An open discovery connection over one of the two backends.
+enum Conn {
+    Ldap3(LdapConn),
+    Gss(Box<LdapTcp>),
+}
+
+impl Conn {
+    /// Run a subtree search and normalise the rows to [`Entry`]. The filter is rendered to the
+    /// backend's form (`to_ldap3_string` / `to_ber`), so callers build one backend-independent
+    /// [`Filter`].
+    fn search(
+        &mut self,
+        base: &str,
+        filter: &Filter,
+        attrs: &[&str],
+    ) -> anyhow::Result<Vec<Entry>> {
+        match self {
+            Conn::Ldap3(ldap) => {
+                let (entries, _res) = ldap
+                    .search(
+                        base,
+                        Scope::Subtree,
+                        &filter.to_ldap3_string(),
+                        attrs.to_vec(),
+                    )?
+                    .success()?;
+                Ok(entries
+                    .into_iter()
+                    .map(|e| {
+                        let se = SearchEntry::construct(e);
+                        let mut attributes: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+                        for (k, vals) in se.attrs {
+                            attributes
+                                .push((k, vals.into_iter().map(String::into_bytes).collect()));
+                        }
+                        for (k, vals) in se.bin_attrs {
+                            attributes.push((k, vals));
+                        }
+                        Entry { attributes }
+                    })
+                    .collect())
+            }
+            Conn::Gss(tcp) => Ok(tcp
+                .search(base, SCOPE_SUBTREE, 0, &filter.to_ber(), attrs)?
+                .into_iter()
+                .map(|se| Entry {
+                    attributes: se.attributes,
+                })
+                .collect()),
+        }
+    }
+
+    fn unbind(self) {
+        match self {
+            Conn::Ldap3(mut l) => {
+                let _ = l.unbind();
+            }
+            Conn::Gss(mut t) => t.unbind(),
+        }
+    }
+}
+
+/// Strip a `DOMAIN\user` prefix or a `user@realm` suffix to the bare sAMAccountName (what the
+/// Kerberos AS-REQ wants); a plain name passes through unchanged.
+fn bare_account(u: &str) -> &str {
+    if let Some(i) = u.rfind('\\') {
+        &u[i + 1..]
+    } else if let Some(i) = u.find('@') {
+        &u[..i]
+    } else {
+        u
+    }
+}
+
+/// Open a discovery connection for the chosen transport.
+fn connect(
+    dc: &str,
+    domain: Option<&str>,
+    transport: DiscoveryTransport,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> anyhow::Result<Conn> {
+    match transport {
+        DiscoveryTransport::Ldap3 { tls } => Ok(Conn::Ldap3(connect_and_bind(
+            dc, domain, tls, username, password,
+        )?)),
+        DiscoveryTransport::GssSeal => {
+            let realm = domain.filter(|d| !d.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("--ldap-seal requires --domain (the Kerberos realm)")
+            })?;
+            let user = username
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--ldap-seal requires --username"))?;
+            let pw = password.ok_or_else(|| {
+                anyhow::anyhow!("--ldap-seal requires --password (the GSS bind builds a TGT)")
+            })?;
+            // The ldap/<spn> ticket needs the DC's FQDN; --dc may be an IP, so learn it from the
+            // rootDSE over an anonymous plaintext-389 bind first, falling back to --dc as given.
+            let fqdn = LdapTcp::dc_fqdn(dc, GSS_TIMEOUT)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| dc.to_string());
+            let conn = LdapTcp::connect_gss(dc, &fqdn, realm, bare_account(user), pw, GSS_TIMEOUT)?;
+            Ok(Conn::Gss(Box::new(conn)))
+        }
+    }
 }
 
 /// Discover domain computers. `base_dn` may be supplied directly, otherwise it is
@@ -25,23 +182,19 @@ pub fn discover_computers(
     base_dn: Option<&str>,
     username: Option<&str>,
     password: Option<&str>,
-    tls: LdapTls,
+    transport: DiscoveryTransport,
 ) -> anyhow::Result<Vec<Computer>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
+    let mut conn = connect(dc, domain, transport, username, password)?;
 
-    let filter = "(objectCategory=computer)";
-    let attrs = vec!["dNSHostName", "cn", "operatingSystem"];
-    let (entries, _res) = ldap
-        .search(&base, Scope::Subtree, filter, attrs)?
-        .success()?;
+    let filter = Filter::eq("objectCategory", "computer");
+    let entries = conn.search(&base, &filter, &["dNSHostName", "cn", "operatingSystem"])?;
 
     let mut out = Vec::new();
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        let dns = first_attr(&e, "dNSHostName");
-        let cn = first_attr(&e, "cn").unwrap_or_default();
-        let os = first_attr(&e, "operatingSystem");
+    for e in &entries {
+        let dns = e.first("dNSHostName");
+        let cn = e.first("cn").unwrap_or_default();
+        let os = e.first("operatingSystem");
         let name = dns.clone().unwrap_or(cn);
         if name.is_empty() {
             continue;
@@ -54,7 +207,7 @@ pub fn discover_computers(
         });
     }
 
-    let _ = ldap.unbind();
+    conn.unbind();
     Ok(out)
 }
 
@@ -75,28 +228,23 @@ pub fn discover_spn_accounts(
     base_dn: Option<&str>,
     username: Option<&str>,
     password: Option<&str>,
-    tls: LdapTls,
+    transport: DiscoveryTransport,
 ) -> anyhow::Result<Vec<SpnAccount>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
+    let mut conn = connect(dc, domain, transport, username, password)?;
 
     // samAccountType 805306368 (0x30000000) = normal user account; this excludes machine accounts
     // (whose 120-char random passwords are not crackable).
-    let filter = "(&(samAccountType=805306368)(servicePrincipalName=*))";
-    let attrs = vec!["sAMAccountName", "servicePrincipalName"];
-    let (entries, _res) = ldap
-        .search(&base, Scope::Subtree, filter, attrs)?
-        .success()?;
+    let filter = Filter::and(vec![
+        Filter::eq("samAccountType", "805306368"),
+        Filter::present("servicePrincipalName"),
+    ]);
+    let entries = conn.search(&base, &filter, &["sAMAccountName", "servicePrincipalName"])?;
 
     let mut out = Vec::new();
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        let sam = first_attr(&e, "sAMAccountName").unwrap_or_default();
-        let spns = e
-            .attrs
-            .get("servicePrincipalName")
-            .cloned()
-            .unwrap_or_default();
+    for e in &entries {
+        let sam = e.first("sAMAccountName").unwrap_or_default();
+        let spns = e.values("servicePrincipalName");
         if sam.is_empty() || spns.is_empty() {
             continue;
         }
@@ -106,7 +254,7 @@ pub fn discover_spn_accounts(
         });
     }
 
-    let _ = ldap.unbind();
+    conn.unbind();
     Ok(out)
 }
 
@@ -119,28 +267,26 @@ pub fn discover_no_preauth_accounts(
     base_dn: Option<&str>,
     username: Option<&str>,
     password: Option<&str>,
-    tls: LdapTls,
+    transport: DiscoveryTransport,
 ) -> anyhow::Result<Vec<String>> {
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
+    let mut conn = connect(dc, domain, transport, username, password)?;
 
-    let filter =
-        "(&(samAccountType=805306368)(userAccountControl:1.2.840.113556.1.4.803:=4194304))";
-    let attrs = vec!["sAMAccountName"];
-    let (entries, _res) = ldap
-        .search(&base, Scope::Subtree, filter, attrs)?
-        .success()?;
+    let filter = Filter::and(vec![
+        Filter::eq("samAccountType", "805306368"),
+        Filter::bit_and("userAccountControl", 4_194_304),
+    ]);
+    let entries = conn.search(&base, &filter, &["sAMAccountName"])?;
 
     let mut out = Vec::new();
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        if let Some(sam) = first_attr(&e, "sAMAccountName") {
+    for e in &entries {
+        if let Some(sam) = e.first("sAMAccountName") {
             if !sam.is_empty() {
                 out.push(sam);
             }
         }
     }
-    let _ = ldap.unbind();
+    conn.unbind();
     Ok(out)
 }
 
@@ -194,7 +340,7 @@ pub fn discover_delegation(
     base_dn: Option<&str>,
     username: Option<&str>,
     password: Option<&str>,
-    tls: LdapTls,
+    transport: DiscoveryTransport,
 ) -> anyhow::Result<Vec<DelegationAccount>> {
     // UAC bits (matched via the LDAP bit-AND rule OID 1.2.840.113556.1.4.803).
     const ACCOUNTDISABLE: u32 = 0x2;
@@ -202,25 +348,16 @@ pub fn discover_delegation(
     const TRUSTED_TO_AUTH_FOR_DELEGATION: u32 = 0x100_0000;
 
     let base = resolve_base(base_dn, domain)?;
-    let mut ldap = connect_and_bind(dc, domain, tls, username, password)?;
+    let mut conn = connect(dc, domain, transport, username, password)?;
     let mut out = Vec::new();
 
     // 1) Unconstrained delegation (users and computers), excluding disabled accounts.
-    let unconstrained = format!(
-        "(&(userAccountControl:1.2.840.113556.1.4.803:={})(!(userAccountControl:1.2.840.113556.1.4.803:={})))",
-        TRUSTED_FOR_DELEGATION, ACCOUNTDISABLE
-    );
-    let (entries, _res) = ldap
-        .search(
-            &base,
-            Scope::Subtree,
-            &unconstrained,
-            vec!["sAMAccountName"],
-        )?
-        .success()?;
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        if let Some(sam) = first_attr(&e, "sAMAccountName").filter(|s| !s.is_empty()) {
+    let unconstrained = Filter::and(vec![
+        Filter::bit_and("userAccountControl", TRUSTED_FOR_DELEGATION),
+        Filter::negate(Filter::bit_and("userAccountControl", ACCOUNTDISABLE)),
+    ]);
+    for e in &conn.search(&base, &unconstrained, &["sAMAccountName"])? {
+        if let Some(sam) = e.first("sAMAccountName").filter(|s| !s.is_empty()) {
             out.push(DelegationAccount {
                 sam_account_name: sam,
                 kind: DelegationKind::Unconstrained,
@@ -230,30 +367,23 @@ pub fn discover_delegation(
     }
 
     // 2) Constrained delegation (± protocol transition).
-    let (entries, _res) = ldap
-        .search(
-            &base,
-            Scope::Subtree,
-            "(msDS-AllowedToDelegateTo=*)",
-            vec![
-                "sAMAccountName",
-                "msDS-AllowedToDelegateTo",
-                "userAccountControl",
-            ],
-        )?
-        .success()?;
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        let sam = first_attr(&e, "sAMAccountName").unwrap_or_default();
+    let constrained = Filter::present("msDS-AllowedToDelegateTo");
+    for e in &conn.search(
+        &base,
+        &constrained,
+        &[
+            "sAMAccountName",
+            "msDS-AllowedToDelegateTo",
+            "userAccountControl",
+        ],
+    )? {
+        let sam = e.first("sAMAccountName").unwrap_or_default();
         if sam.is_empty() {
             continue;
         }
-        let targets = e
-            .attrs
-            .get("msDS-AllowedToDelegateTo")
-            .cloned()
-            .unwrap_or_default();
-        let uac: u32 = first_attr(&e, "userAccountControl")
+        let targets = e.values("msDS-AllowedToDelegateTo");
+        let uac: u32 = e
+            .first("userAccountControl")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let kind = if uac & TRUSTED_TO_AUTH_FOR_DELEGATION != 0 {
@@ -269,25 +399,19 @@ pub fn discover_delegation(
     }
 
     // 3) Resource-based constrained delegation (binary SD → allowed SIDs, best-effort).
-    let (entries, _res) = ldap
-        .search(
-            &base,
-            Scope::Subtree,
-            "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)",
-            vec!["sAMAccountName", "msDS-AllowedToActOnBehalfOfOtherIdentity"],
-        )?
-        .success()?;
-    for entry in entries {
-        let e = SearchEntry::construct(entry);
-        let sam = first_attr(&e, "sAMAccountName").unwrap_or_default();
+    let rbcd = Filter::present("msDS-AllowedToActOnBehalfOfOtherIdentity");
+    for e in &conn.search(
+        &base,
+        &rbcd,
+        &["sAMAccountName", "msDS-AllowedToActOnBehalfOfOtherIdentity"],
+    )? {
+        let sam = e.first("sAMAccountName").unwrap_or_default();
         if sam.is_empty() {
             continue;
         }
         let targets = e
-            .bin_attrs
-            .get("msDS-AllowedToActOnBehalfOfOtherIdentity")
-            .and_then(|v| v.first())
-            .map(|sd| sids_from_sd_dacl(sd))
+            .first_raw("msDS-AllowedToActOnBehalfOfOtherIdentity")
+            .map(sids_from_sd_dacl)
             .unwrap_or_default();
         out.push(DelegationAccount {
             sam_account_name: sam,
@@ -296,7 +420,7 @@ pub fn discover_delegation(
         });
     }
 
-    let _ = ldap.unbind();
+    conn.unbind();
     Ok(out)
 }
 
@@ -410,10 +534,6 @@ fn bind_name(username: &str, domain: Option<&str>) -> String {
         Some(d) => format!("{username}@{d}"),
         None => username.to_string(),
     }
-}
-
-fn first_attr(entry: &SearchEntry, key: &str) -> Option<String> {
-    entry.attrs.get(key).and_then(|v| v.first()).cloned()
 }
 
 /// Build the connection URL: LDAPS on 636 when `ldaps`, else plaintext LDAP on 389.
