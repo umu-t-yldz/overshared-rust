@@ -10,6 +10,14 @@
 //! (master keys live under user profiles on `C$`/`ADMIN$`, so in practice this needs
 //! `--crawl-admin` or a copied profile share). Wrong credential / unrelated blobs simply don't
 //! resolve — nothing is fabricated, and an unverified signature is labelled as such.
+//!
+//! **Online (domain-wide) recovery — deferred integration point.** For a master key that *no*
+//! local credential can unseal, the DC can decrypt it server-side via MS-BKRP RESTORE
+//! ([`sm_smb::bkrp::restore_secret`], the RPC is implemented + dispatch-verified over the sealed
+//! pipe): hand it the master-key file's domain-backup portion and it returns the cleartext master
+//! key, which then seeds [`Resolver::add_resolved`] exactly like a locally-unsealed one. Wiring the
+//! harvest → extract-domain-blob → RESTORE → `add_resolved` flow through a live DC connection is
+//! left as future work (needs a harvested domain-user master key to verify end-to-end).
 
 use crate::model::{FileEntry, SecretFinding};
 use sm_secrets::dpapi::{self, DpapiBlob, Resolver};

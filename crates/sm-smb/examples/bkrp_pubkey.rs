@@ -49,5 +49,25 @@ async fn main() {
         }
     }
 
+    // Optional: exercise the RESTORE wire path. A dummy (non-masterkey) blob is expected to be
+    // rejected by the server's crypto with a status (NOT an NDR BAD_STUB fault) — that confirms the
+    // request marshalling dispatches. A real end-to-end decrypt needs a harvested domain-user
+    // master-key blob (deferred). Fresh service ticket so the AP-REQ doesn't replay-collide.
+    if std::env::var_os("RESTORE_TEST").is_some() {
+        let st2 = sm_krb::get_service_ticket(kdc, &tgt, &["cifs", target]).expect("st restore");
+        let dummy = vec![0u8; 32];
+        eprintln!(
+            "[*] RESTORE dispatch test with a {}-byte dummy blob ...",
+            dummy.len()
+        );
+        match bkrp::restore_secret(&mut conn, tree.tree_id, &tgt, &st2, &dummy).await {
+            Ok(out) => println!(
+                "RESTORE returned {} bytes (unexpected for a dummy blob)",
+                out.len()
+            ),
+            Err(e) => println!("RESTORE dispatch result: {e}"),
+        }
+    }
+
     let _ = ops::tree_disconnect(&mut conn, tree.tree_id).await;
 }
