@@ -83,8 +83,11 @@ fn parse_blob_response(stub: &[u8]) -> Result<Vec<u8>, BkrpError> {
         return Err(BkrpError::Malformed("null ppDataOut"));
     }
     let count = rd(&mut p)? as usize; // conformant array max_count = *pcbDataOut
+    let end = p
+        .checked_add(count)
+        .ok_or(BkrpError::Malformed("blob len overflow"))?;
     let data = stub
-        .get(p..p + count)
+        .get(p..end)
         .ok_or(BkrpError::Malformed("blob bytes oob"))?;
     Ok(data.to_vec())
 }

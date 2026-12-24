@@ -85,18 +85,16 @@ impl SealedRpc {
         opnum: u16,
         stub: &[u8],
     ) -> Result<Vec<u8>, RpcAuthError> {
-        let req = dcerpc::build_request_sealed(
-            opnum,
-            stub,
-            &self.key,
-            self.seq,
-            self.call_id,
-            AUTH_CTX_ID,
-        );
-        let resp = ops::pipe_transceive(conn, self.tree_id, self.fid, &req).await?;
-        let plain = dcerpc::parse_response_sealed(&resp, &self.key)?;
+        // Consume this call's sequence/call id BEFORE the fallible send+parse: a GSS sequence
+        // number is burned the moment the sealed request is built for the wire, so on any error the
+        // association must not re-seal at the same seq (that would desync from the server).
+        let seq = self.seq;
+        let call_id = self.call_id;
         self.seq += 1;
         self.call_id += 1;
+        let req = dcerpc::build_request_sealed(opnum, stub, &self.key, seq, call_id, AUTH_CTX_ID);
+        let resp = ops::pipe_transceive(conn, self.tree_id, self.fid, &req).await?;
+        let plain = dcerpc::parse_response_sealed(&resp, &self.key)?;
         Ok(plain)
     }
 

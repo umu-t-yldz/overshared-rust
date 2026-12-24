@@ -211,7 +211,9 @@ pub fn wrap_dce(key: &Key, seq: u64, data: &[u8], acceptor_subkey: bool) -> (Vec
     let k = key.encrypt(KG_USAGE_INITIATOR_SEAL, &pt);
     let n = (RRC + EC) as usize;
     let r = rotate_right(&k, n);
-    let split = 16 + n; // 16-byte token header + rotated crypto
+    // 16-byte token header + the rotated crypto trailer. `k` is our own Kerberos ciphertext
+    // (confounder 16 + plaintext + HMAC 12 >= 44), so split <= r.len(); clamp defensively anyway.
+    let split = (16 + n).min(r.len());
     let sealed_stub = r[split..].to_vec();
     let mut auth_value = wrap_header(flags, EC, RRC, seq).to_vec();
     auth_value.extend_from_slice(&r[..split]);
