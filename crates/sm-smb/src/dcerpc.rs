@@ -2,6 +2,9 @@
 //! and REQUEST / RESPONSE, little-endian NDR. Just enough to drive share enumeration over a
 //! named pipe; it is not a general RPC runtime.
 
+use sm_krb::crypto::Key;
+use sm_krb::gss;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DceError {
     #[error("short PDU")]
@@ -12,6 +15,8 @@ pub enum DceError {
     Fault(u32),
     #[error("unexpected PDU type {0}")]
     UnexpectedType(u8),
+    #[error("gss unwrap failed: {0}")]
+    Gss(String),
 }
 
 mod ptype {
@@ -22,6 +27,17 @@ mod ptype {
     pub const BIND_ACK: u8 = 12;
     pub const BIND_NAK: u8 = 13;
 }
+
+/// MS-RPCE authentication constants.
+/// `RPC_C_AUTHN_GSS_NEGOTIATE` (SPNEGO) — the auth_type in the `sec_trailer`.
+pub const RPC_C_AUTHN_GSS_NEGOTIATE: u8 = 9;
+/// `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` — sign + seal every PDU stub.
+pub const RPC_C_AUTHN_LEVEL_PKT_PRIVACY: u8 = 6;
+/// The stub is padded to this boundary before sealing (the GSS AES block size); the count goes in
+/// the `sec_trailer` `auth_pad_length` so the server strips it after decrypt.
+const SEAL_PAD_ALIGN: usize = 16;
+/// Size of the DCERPC `sec_trailer` (auth_type, auth_level, pad_len, reserved, auth_context_id).
+const SEC_TRAILER_LEN: usize = 8;
 
 const PFC_FIRST: u8 = 0x01;
 const PFC_LAST: u8 = 0x02;
@@ -100,6 +116,145 @@ pub fn build_request(opnum: u16, stub: &[u8]) -> Vec<u8> {
     push_u16(&mut pdu, opnum);
     pdu.extend_from_slice(stub);
     pdu
+}
+
+/// Common 16-byte header with an explicit `auth_length` (for PDUs carrying an auth trailer).
+fn push_header_auth(v: &mut Vec<u8>, pt: u8, frag_len: u16, auth_len: u16, call_id: u32) {
+    v.push(5); // rpc_vers
+    v.push(0); // rpc_vers_minor
+    v.push(pt); // ptype
+    v.push(PFC_FIRST | PFC_LAST); // pfc_flags (no header-signing negotiation)
+    v.extend_from_slice(&DREP);
+    push_u16(v, frag_len);
+    push_u16(v, auth_len);
+    push_u32(v, call_id);
+}
+
+/// Append a `sec_trailer` (MS-RPCE 2.2.2.11): auth_type, auth_level, auth_pad_length, reserved,
+/// auth_context_id.
+fn push_sec_trailer(v: &mut Vec<u8>, auth_type: u8, auth_level: u8, pad: u8, auth_ctx_id: u32) {
+    v.push(auth_type);
+    v.push(auth_level);
+    v.push(pad);
+    v.push(0); // reserved
+    push_u32(v, auth_ctx_id);
+}
+
+/// Build a BIND PDU that carries a GSS auth token (the SPNEGO AP-REQ) and declares the given
+/// `auth_type`/`auth_level` for the association. The token is cleartext (context negotiation); only
+/// subsequent REQUEST stubs are sealed. The body is padded to a 4-byte boundary before the
+/// `sec_trailer`, with the count recorded in `auth_pad_length`.
+pub fn build_bind_auth(
+    iface_uuid: &[u8; 16],
+    iface_ver: u32,
+    auth_type: u8,
+    auth_level: u8,
+    auth_ctx_id: u32,
+    auth_token: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, 4280); // max_xmit_frag
+    push_u16(&mut body, 4280); // max_recv_frag
+    push_u32(&mut body, 0); // assoc_group_id
+    body.push(1); // num_context_elements
+    body.push(0); // reserved
+    push_u16(&mut body, 0); // reserved2
+    push_u16(&mut body, 0); // context_id (presentation context 0)
+    body.push(1); // num_transfer_syntaxes
+    body.push(0); // reserved
+    body.extend_from_slice(iface_uuid);
+    push_u32(&mut body, iface_ver);
+    body.extend_from_slice(&NDR_SYNTAX);
+    push_u32(&mut body, NDR_SYNTAX_VER);
+
+    let pad = (4 - (body.len() % 4)) % 4;
+    body.resize(body.len() + pad, 0);
+    push_sec_trailer(&mut body, auth_type, auth_level, pad as u8, auth_ctx_id);
+    body.extend_from_slice(auth_token);
+
+    let frag_len = (16 + body.len()) as u16;
+    let mut pdu = Vec::with_capacity(frag_len as usize);
+    push_header_auth(&mut pdu, ptype::BIND, frag_len, auth_token.len() as u16, 1);
+    pdu.extend_from_slice(&body);
+    pdu
+}
+
+/// Build a REQUEST PDU whose NDR `stub` is sealed (RPC_C_AUTHN_LEVEL_PKT_PRIVACY) with the Kerberos
+/// per-message `key` at sequence `seq`. The stub is padded to [`SEAL_PAD_ALIGN`] (the pad recorded
+/// in the `sec_trailer`), sealed in place via [`gss::wrap_dce`], and the GSS auth value is appended
+/// after the `sec_trailer`.
+pub fn build_request_sealed(
+    opnum: u16,
+    stub: &[u8],
+    key: &Key,
+    seq: u64,
+    call_id: u32,
+    auth_ctx_id: u32,
+) -> Vec<u8> {
+    let pad = (SEAL_PAD_ALIGN - (stub.len() % SEAL_PAD_ALIGN)) % SEAL_PAD_ALIGN;
+    let mut padded = Vec::with_capacity(stub.len() + pad);
+    padded.extend_from_slice(stub);
+    padded.resize(stub.len() + pad, 0);
+
+    let (sealed, auth_value) = gss::wrap_dce(key, seq, &padded, false);
+    let frag_len = (16 + 8 + sealed.len() + SEC_TRAILER_LEN + auth_value.len()) as u16;
+    let mut pdu = Vec::with_capacity(frag_len as usize);
+    push_header_auth(
+        &mut pdu,
+        ptype::REQUEST,
+        frag_len,
+        auth_value.len() as u16,
+        call_id,
+    );
+    push_u32(&mut pdu, sealed.len() as u32); // alloc_hint
+    push_u16(&mut pdu, 0); // p_cont_id (presentation context 0)
+    push_u16(&mut pdu, opnum);
+    pdu.extend_from_slice(&sealed);
+    push_sec_trailer(
+        &mut pdu,
+        RPC_C_AUTHN_GSS_NEGOTIATE,
+        RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+        pad as u8,
+        auth_ctx_id,
+    );
+    pdu.extend_from_slice(&auth_value);
+    pdu
+}
+
+/// Parse a single sealed RESPONSE PDU and return the decrypted NDR stub (auth pad stripped). A
+/// FAULT is surfaced. Assumes one fragment (our sealed calls — policy open, secret query — fit the
+/// negotiated 4280-byte frag); multi-fragment sealed reassembly is not yet handled.
+pub fn parse_response_sealed(buf: &[u8], key: &Key) -> Result<Vec<u8>, DceError> {
+    if buf.len() < RESPONSE_STUB_OFFSET {
+        return Err(DceError::Short);
+    }
+    let pt = buf[2];
+    let frag_len = u16::from_le_bytes([buf[8], buf[9]]) as usize;
+    let auth_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+    if pt == ptype::FAULT {
+        let status = if buf.len() >= 28 {
+            u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]])
+        } else {
+            0
+        };
+        return Err(DceError::Fault(status));
+    }
+    if pt != ptype::RESPONSE {
+        return Err(DceError::UnexpectedType(pt));
+    }
+    if frag_len > buf.len() || frag_len < RESPONSE_STUB_OFFSET + SEC_TRAILER_LEN + auth_len {
+        return Err(DceError::Short);
+    }
+    let sealed_end = frag_len - SEC_TRAILER_LEN - auth_len;
+    let sealed = &buf[RESPONSE_STUB_OFFSET..sealed_end];
+    let sec_trailer = &buf[sealed_end..sealed_end + SEC_TRAILER_LEN];
+    let auth_pad = sec_trailer[2] as usize;
+    let auth_value = &buf[sealed_end + SEC_TRAILER_LEN..sealed_end + SEC_TRAILER_LEN + auth_len];
+
+    let plain =
+        gss::unwrap_dce(key, sealed, auth_value).map_err(|e| DceError::Gss(e.to_string()))?;
+    let end = plain.len().saturating_sub(auth_pad);
+    Ok(plain[..end].to_vec())
 }
 
 /// Stub offset inside a RESPONSE PDU: header(16) + alloc_hint(4) + context_id(2) +
@@ -265,6 +420,104 @@ mod tests {
 
         // Empty buffer is not a complete message.
         assert!(!message_complete(&[]));
+    }
+
+    fn seal_key() -> Key {
+        Key::new(
+            sm_krb::crypto::Etype::Aes256CtsHmacSha1_96,
+            vec![0x5Au8; 32],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bind_auth_pdu_shape() {
+        let uuid = [0u8; 16];
+        let token = vec![0xAAu8; 37]; // odd length to exercise the body 4-byte pad
+        let pdu = build_bind_auth(
+            &uuid,
+            0,
+            RPC_C_AUTHN_GSS_NEGOTIATE,
+            RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+            0,
+            &token,
+        );
+        assert_eq!(pdu[2], ptype::BIND);
+        assert_eq!(u16::from_le_bytes([pdu[8], pdu[9]]) as usize, pdu.len()); // frag_len
+        assert_eq!(u16::from_le_bytes([pdu[10], pdu[11]]) as usize, token.len()); // auth_length
+                                                                                  // sec_trailer sits right before the token.
+        let st = pdu.len() - token.len() - SEC_TRAILER_LEN;
+        assert_eq!(pdu[st], RPC_C_AUTHN_GSS_NEGOTIATE);
+        assert_eq!(pdu[st + 1], RPC_C_AUTHN_LEVEL_PKT_PRIVACY);
+    }
+
+    #[test]
+    fn sealed_request_shape() {
+        let k = seal_key();
+        let pdu = build_request_sealed(15, &[1u8, 2, 3, 4], &k, 0, 1, 0);
+        assert_eq!(pdu[2], ptype::REQUEST);
+        assert_eq!(u16::from_le_bytes([pdu[22], pdu[23]]), 15); // opnum
+        let auth_len = u16::from_le_bytes([pdu[10], pdu[11]]) as usize;
+        assert_eq!(auth_len, 60); // 16 header + RRC(28) + 16, EC=0
+        assert_eq!(u16::from_le_bytes([pdu[8], pdu[9]]) as usize, pdu.len());
+    }
+
+    /// Build a sealed RESPONSE PDU the way the server would (initiator-flagged token here, so
+    /// `unwrap_dce` selects the initiator usage and the round-trip closes) and confirm
+    /// `parse_response_sealed` recovers the exact stub, pad stripped.
+    #[test]
+    fn sealed_response_round_trips() {
+        let k = seal_key();
+        let stub = vec![0xC3u8; 20]; // not 16-aligned → exercises auth_pad
+        let pad = (SEAL_PAD_ALIGN - (stub.len() % SEAL_PAD_ALIGN)) % SEAL_PAD_ALIGN;
+        let mut padded = stub.clone();
+        padded.resize(stub.len() + pad, 0);
+        let (sealed, auth_value) = gss::wrap_dce(&k, 0, &padded, false);
+
+        let frag_len =
+            (RESPONSE_STUB_OFFSET + sealed.len() + SEC_TRAILER_LEN + auth_value.len()) as u16;
+        let mut resp = Vec::new();
+        push_header_auth(
+            &mut resp,
+            ptype::RESPONSE,
+            frag_len,
+            auth_value.len() as u16,
+            1,
+        );
+        push_u32(&mut resp, sealed.len() as u32); // alloc_hint
+        push_u16(&mut resp, 0); // context_id
+        resp.push(0); // cancel_count
+        resp.push(0); // reserved
+        resp.extend_from_slice(&sealed);
+        push_sec_trailer(
+            &mut resp,
+            RPC_C_AUTHN_GSS_NEGOTIATE,
+            RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+            pad as u8,
+            0,
+        );
+        resp.extend_from_slice(&auth_value);
+
+        assert_eq!(parse_response_sealed(&resp, &k).unwrap(), stub);
+    }
+
+    #[test]
+    fn sealed_response_surfaces_fault() {
+        let k = seal_key();
+        let mut p = vec![5, 0, ptype::FAULT, PFC_FIRST | PFC_LAST];
+        p.extend_from_slice(&DREP);
+        push_u16(&mut p, 32);
+        push_u16(&mut p, 0);
+        push_u32(&mut p, 1);
+        push_u32(&mut p, 0);
+        push_u16(&mut p, 0);
+        p.push(0);
+        p.push(0);
+        push_u32(&mut p, 0x0000_0005); // status at offset 24
+        match parse_response_sealed(&p, &k) {
+            Err(DceError::Fault(0x5)) => {}
+            other => panic!("expected fault, got {other:?}"),
+        }
     }
 
     #[test]

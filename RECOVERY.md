@@ -44,7 +44,8 @@ fast-orientation + recovery layer on top of those.
 
 ## Current status (code)
 
-- **315 tests green** (root 108, sm-secrets 100, sm-krb 53, sm-smb 42, sm-auth 8, integration 2+2; +1 doctest ignored).
+- **322 tests green** (root 108, sm-secrets 100, sm-krb 56, sm-smb 46, sm-auth 8, integration 2+2; +1 doctest ignored).
+- **Chunk 53 DONE (2026-12-24): DCERPC packet privacy (Kerberos sign+seal over a named pipe), live-verified.** `sm_krb::gss::{wrap_dce,unwrap_dce}` (DCE in-place CFX wrap), `dcerpc::{build_bind_auth,build_request_sealed,parse_response_sealed}`, and `rpcauth::SealedRpc`. Live: sealed BIND to `\lsarpc` + sealed `LsarOpenPolicy2` → status 0 (`examples/rpc_seal`). Interop gotcha handled: Windows over-reports RPC `auth_length` by 16 trailing zero bytes, so `unwrap_dce` slices exactly `rrc+ec+16` crypto bytes after the token header. This unblocks **chunk 54 = MS-BKRP / remote LSA `G$BCKUPKEY_*` retrieval** over the sealed pipe (the current frontier).
 - Chunk 45 `--userlist` AS-REP spray is now **LIVE-VERIFIED** (3-name list, no creds, smlab_dom temp-flagged + reverted) and a leading-UTF-8-BOM strip was added to the userlist parser. Chunks 46–52 + 51 since then (delegation, sealed-LDAP-over-389 stack + its discovery wiring `--ldap-seal`, ccache parser) are all done. Next roadmap items: MS-BKRP; then optional async pipeline / ShareGraph polish / ccache `KRB5CCNAME` short-circuit.
 - All three gates green: `fmt`, `clippy -D warnings`, `test --workspace`.
 - **UPDATE 2026-12-23 — the detailed chunk line below predates chunks 46–52.** Since chunk 45:

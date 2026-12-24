@@ -38,7 +38,6 @@ impl From<KrbCryptoError> for GssError {
 }
 
 /// Rotate data right by count octets (RFC 4121 4.2.5 RRC); the inverse of rotate_left.
-#[cfg(test)]
 fn rotate_right(data: &[u8], count: usize) -> Vec<u8> {
     if data.is_empty() {
         return Vec::new();
@@ -173,6 +172,85 @@ pub fn unwrap(key: &Key, token: &[u8]) -> Result<Vec<u8>, GssError> {
     }
 }
 
+/// Choose the per-message key usage from a received token's flags: a token the acceptor sent uses
+/// the acceptor-seal usage, otherwise the initiator-seal usage.
+fn seal_usage_for(flags: u8) -> u32 {
+    if flags & FLAG_SENT_BY_ACCEPTOR != 0 {
+        KG_USAGE_ACCEPTOR_SEAL
+    } else {
+        KG_USAGE_INITIATOR_SEAL
+    }
+}
+
+/// GSS_Wrap in the DCE/RPC "in-place" style (MS-RPCE packet privacy with the AES CFX mechanism).
+///
+/// Unlike the SASL wrap ([`wrap`]), DCERPC keeps the sealed stub where the cleartext stub was and
+/// carries the token header + trailing crypto separately in the RPC auth trailer. Returns
+/// `(sealed_stub, auth_value)`: `sealed_stub` replaces the request stub (same length as `data`),
+/// and `auth_value` is the RPC authentication value placed right after the 8-byte `sec_trailer`.
+///
+/// `data` MUST already be a multiple of 16 bytes (the caller pads the stub and records the pad in
+/// `sec_trailer.auth_pad_length`), so the GSS extra-count EC is 0 and the RRC is the fixed 28 =
+/// 16-byte token header + 12-byte HMAC-SHA1-96, chosen so the stub seals in place. The Kerberos
+/// checksum covers only `data || token_header` — the RPC PDU header is NOT included (Microsoft does
+/// not sign the header unless header-signing is negotiated), so no associated data is needed.
+pub fn wrap_dce(key: &Key, seq: u64, data: &[u8], acceptor_subkey: bool) -> (Vec<u8>, Vec<u8>) {
+    const RRC: u16 = 28;
+    const EC: u16 = 0;
+    let flags = FLAG_SEALED
+        | if acceptor_subkey {
+            FLAG_ACCEPTOR_SUBKEY
+        } else {
+            0
+        };
+    // Header with RRC = 0 during the crypto (RFC 4121 4.2.6: RRC is applied afterwards).
+    let h0 = wrap_header(flags, EC, 0, seq);
+    let mut pt = Vec::with_capacity(data.len() + 16);
+    pt.extend_from_slice(data);
+    pt.extend_from_slice(&h0);
+    let k = key.encrypt(KG_USAGE_INITIATOR_SEAL, &pt);
+    let n = (RRC + EC) as usize;
+    let r = rotate_right(&k, n);
+    let split = 16 + n; // 16-byte token header + rotated crypto
+    let sealed_stub = r[split..].to_vec();
+    let mut auth_value = wrap_header(flags, EC, RRC, seq).to_vec();
+    auth_value.extend_from_slice(&r[..split]);
+    (sealed_stub, auth_value)
+}
+
+/// GSS_Unwrap for a DCE/RPC-style sealed response: reconstruct the plaintext stub from the sealed
+/// stub (left in place in the RESPONSE PDU) and the RPC auth value (which starts with the 16-byte
+/// token header). Reverses the rotation using the header's own RRC/EC, decrypts (which verifies the
+/// HMAC), and strips the trailing token-header copy + EC pad.
+pub fn unwrap_dce(key: &Key, sealed_stub: &[u8], auth_value: &[u8]) -> Result<Vec<u8>, GssError> {
+    if auth_value.len() < 16 {
+        return Err(GssError::Short);
+    }
+    if auth_value[0..2] != TOK_WRAP {
+        return Err(GssError::BadTokenId);
+    }
+    let flags = auth_value[2];
+    let ec = u16::from_be_bytes([auth_value[4], auth_value[5]]) as usize;
+    let rrc = u16::from_be_bytes([auth_value[6], auth_value[7]]) as usize;
+    let n = rrc + ec;
+    // The ciphertext not left in the sealed stub is exactly `rrc + ec + 16` bytes after the
+    // 16-byte token header: the rotated confounder + checksum (RRC) plus the 16-byte encrypted
+    // copy of the token header. Windows can append extra trailing pad to the RPC auth value (its
+    // auth_length over-reports), so slice to this length rather than trusting the whole value — a
+    // wrong slice is still caught by the HMAC on decrypt.
+    let keep = (rrc + ec + 16).min(auth_value.len().saturating_sub(16));
+    // rotated = (that crypto trailer) || the in-place sealed stub.
+    let mut rotated = Vec::with_capacity(keep + sealed_stub.len());
+    rotated.extend_from_slice(&auth_value[16..16 + keep]);
+    rotated.extend_from_slice(sealed_stub);
+    let k = rotate_left(&rotated, n);
+    let plain = key.decrypt(seal_usage_for(flags), &k)?;
+    if plain.len() < 16 + ec {
+        return Err(GssError::Short);
+    }
+    Ok(plain[..plain.len() - 16 - ec].to_vec())
+}
+
 /// Build a 16-byte MIC token header (RFC 4121 4.2.6.1): TOK_ID 04 04, flags, 5 filler, SND_SEQ.
 fn mic_header(flags: u8, seq: u64) -> [u8; 16] {
     let mut h = [0u8; 16];
@@ -287,6 +365,51 @@ mod tests {
         assert_eq!(&tok[0..2], &TOK_MIC);
         verify_mic(&k, &tok, msg).unwrap();
         assert!(verify_mic(&k, &tok, b"different message").is_err());
+    }
+
+    #[test]
+    fn wrap_dce_round_trips_in_place() {
+        let k = key();
+        // 16-aligned stub (caller pre-pads for DCERPC); the sealed stub stays the same length.
+        let stub = vec![0xABu8; 32];
+        let (sealed, auth) = wrap_dce(&k, 0, &stub, false);
+        assert_eq!(
+            sealed.len(),
+            stub.len(),
+            "stub seals in place (same length)"
+        );
+        assert_eq!(auth.len(), 60, "auth value = 16 header + RRC(28) + 16");
+        assert_eq!(&auth[0..2], &TOK_WRAP);
+        assert_eq!(auth[2] & FLAG_SEALED, FLAG_SEALED);
+        assert_eq!(u16::from_be_bytes([auth[6], auth[7]]), 28); // RRC on the wire
+        assert_eq!(unwrap_dce(&k, &sealed, &auth).unwrap(), stub);
+    }
+
+    #[test]
+    fn wrap_dce_detects_tampering() {
+        let k = key();
+        let stub = vec![0x11u8; 16];
+        let (mut sealed, auth) = wrap_dce(&k, 5, &stub, false);
+        sealed[0] ^= 0x80;
+        assert!(unwrap_dce(&k, &sealed, &auth).is_err());
+    }
+
+    #[test]
+    fn wrap_dce_acceptor_flag_selects_usage() {
+        // A server-style token (SentByAcceptor) must unwrap under the acceptor usage. Build one by
+        // hand mirroring wrap_dce but with the acceptor flag + KG_USAGE_ACCEPTOR_SEAL.
+        let k = key();
+        let stub = vec![0x7u8; 16];
+        let flags = FLAG_SEALED | FLAG_SENT_BY_ACCEPTOR;
+        let h0 = wrap_header(flags, 0, 0, 3);
+        let mut pt = stub.clone();
+        pt.extend_from_slice(&h0);
+        let enc = k.encrypt(KG_USAGE_ACCEPTOR_SEAL, &pt);
+        let r = rotate_right(&enc, 28);
+        let sealed = r[44..].to_vec();
+        let mut auth = wrap_header(flags, 0, 28, 3).to_vec();
+        auth.extend_from_slice(&r[..44]);
+        assert_eq!(unwrap_dce(&k, &sealed, &auth).unwrap(), stub);
     }
 
     #[test]

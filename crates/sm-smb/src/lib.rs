@@ -13,6 +13,7 @@ pub mod dcerpc;
 pub mod lsarpc;
 pub mod ntlm;
 pub mod ops;
+pub mod rpcauth;
 pub mod sd;
 pub mod session;
 pub mod sign;
