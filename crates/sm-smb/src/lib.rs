@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bkrp;
 pub mod client;
 pub mod crypt;
 pub mod dcerpc;
