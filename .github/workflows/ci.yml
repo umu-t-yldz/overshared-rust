@@ -1,60 +1,99 @@
+# ShareMapper CI — gates + release binary.
+#
+# The project targets the GNU Windows toolchain (`x86_64-pc-windows-gnu`): see RECOVERY.md. On a
+# GitHub `windows-latest` runner the *default* host is MSVC, so each job sets the GNU toolchain as
+# the default and then builds with NO `--target` flag — exactly the project's local convention
+# (adding `--target` switches cargo into cross mode and breaks build-script linking). rustup's GNU
+# toolchain bundles its own mingw-w64 linker + Windows import libs (the `rust-mingw` component), so
+# no external MinGW and no `link-self-contained` are needed on CI.
+#
+# NOTE: this workflow has not been executed on a real runner from the dev box; the gate commands
+# themselves are the project's proven local ones. If the GNU link step ever fails on the runner,
+# add an explicit MSYS2/mingw install step before the build.
 name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
 
 jobs:
-  # Core builds and tests on Linux with no C/system dependencies (the pure-Rust SMB stack).
-  linux:
-    name: Linux (stable)
-    runs-on: ubuntu-latest
+  gates:
+    name: gates (fmt / clippy / test) — windows-gnu
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install & default the windows-gnu toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --component rustfmt --component clippy --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+          cargo -vV
+
+      - name: Cache cargo + target
+        uses: actions/cache@v4
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-gnu-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-gnu-cargo-
+
+      - name: Formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
+
+      - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
+
+      - name: Tests
         run: cargo test --workspace
 
-  # The optional libsmbclient backend (Linux only, behind the `smb` feature).
-  linux-smb-feature:
-    name: Linux (libsmbclient feature)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install libsmbclient
-        run: sudo apt-get update && sudo apt-get install -y libsmbclient-dev
-      - name: Build with smb feature
-        run: cargo build --features smb
-
-  # Windows uses the GNU toolchain (no Visual Studio Build Tools), matching the dev box.
-  windows-gnu:
-    name: Windows (x86_64-pc-windows-gnu)
+  release-build:
+    name: release binary — windows-gnu
     runs-on: windows-latest
-    env:
-      RUSTFLAGS: -C link-self-contained=yes
+    needs: gates
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install & default the windows-gnu toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Cache cargo + target
+        uses: actions/cache@v4
         with:
-          targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --target x86_64-pc-windows-gnu
-      # Live SMB tests (examples/*, the localhost negotiate test) need a server and are skipped
-      # in CI; the hermetic unit tests run everywhere.
-      - name: Test (unit)
-        run: cargo test --workspace --target x86_64-pc-windows-gnu
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-gnu-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-gnu-release-
+
+      - name: Build release
+        run: cargo build --release --bin sharemapper
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sharemapper-windows-gnu
+          path: target/release/sharemapper.exe
+          if-no-files-found: error
+
+      # On a tag push, attach the built binary to the GitHub release.
+      - name: Attach binary to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: gh release upload "${env:GITHUB_REF_NAME}" target/release/sharemapper.exe --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
