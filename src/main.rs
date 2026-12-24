@@ -3,7 +3,7 @@
 use anyhow::Context;
 use clap::Parser;
 use log::{info, warn};
-use rayon::prelude::*;
+use std::sync::Arc;
 use std::time::Duration;
 
 use overshared::analysis::{self, AnalysisConfig};
@@ -12,6 +12,7 @@ use overshared::crawl;
 use overshared::discovery;
 use overshared::dpapi_resolve;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
+use overshared::pipeline;
 use overshared::ratelimit::RateLimiter;
 use overshared::report;
 use overshared::resume;
@@ -44,10 +45,15 @@ fn main() -> anyhow::Result<()> {
 
     let started = now();
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cli.threads.max(1))
-        .build()
-        .context("building thread pool")?;
+    // The rayon pool stays the home of CPU-bound secret parsing. It is wrapped in an `Arc` so it
+    // can be cloned into the async per-host crawl tasks (which run secret extraction on it) without
+    // changing the existing `&ThreadPool` call sites — `&*pool` / deref coercion still yields one.
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads.max(1))
+            .build()
+            .context("building thread pool")?,
+    );
 
     // Stages 1â€“3c: gather computers, shares, crawled files, and the secrets extracted from them â€”
     // offline from a local path, or over SMB (discovery â†’ reachability â†’ enumerate â†’ crawl â†’
@@ -272,7 +278,18 @@ fn scan_for_secrets(
     pool: &rayon::ThreadPool,
     files: &[FileEntry],
 ) -> Vec<SecretFinding> {
-    if cli.no_secrets || files.is_empty() {
+    scan_files_on_pool(cli.no_secrets, pool, files)
+}
+
+/// Core of [`scan_for_secrets`], parameterised on the `--no-secrets` flag rather than the whole
+/// `Cli`, so it can be invoked from an owned-capture async crawl task (which cannot borrow `cli`).
+/// Behaviour is identical: honor `--no-secrets`, skip empty inputs, parse on the rayon pool.
+fn scan_files_on_pool(
+    no_secrets: bool,
+    pool: &rayon::ThreadPool,
+    files: &[FileEntry],
+) -> Vec<SecretFinding> {
+    if no_secrets || files.is_empty() {
         Vec::new()
     } else {
         pool.install(|| {
@@ -639,7 +656,7 @@ fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
 #[allow(clippy::type_complexity)]
 fn gather_smb(
     cli: &Cli,
-    pool: &rayon::ThreadPool,
+    pool: &Arc<rayon::ThreadPool>,
 ) -> anyhow::Result<(
     Vec<Computer>,
     Vec<Share>,
@@ -665,6 +682,17 @@ fn gather_smb(
     };
     info!("discovered {} computer(s)", computers.len());
 
+    // The per-host I/O fan-out (reachability, enumerate, crawl) is scheduled on the tokio
+    // `pipeline::run_bounded` Semaphore runner instead of rayon: each host's synchronous,
+    // runtime-spinning work runs in `spawn_blocking`, capped at `concurrency` in flight (matching
+    // the old rayon pool size) and returned in input order. One multi-threaded runtime drives them
+    // all; CPU-bound secret parsing stays on the rayon `pool`.
+    let concurrency = cli.threads.max(1);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+
     // 2. Filter to hosts reachable on TCP/445.
     let timeout = Duration::from_millis(cli.timeout_ms);
     if cli.no_port_filter {
@@ -672,7 +700,7 @@ fn gather_smb(
             c.reachable_445 = true;
         }
     } else {
-        computers = discovery::filter_reachable(pool, computers, timeout);
+        computers = rt.block_on(discovery::filter_reachable(concurrency, computers, timeout));
     }
     let reachable: Vec<Computer> = computers
         .iter()
@@ -713,9 +741,13 @@ fn gather_smb(
         smb::make_enumerator(creds).context("selecting SMB backend")?
     };
     info!("SMB backend: {}", enumerator.backend_name());
+    // The trait is `Send + Sync`; move it behind an `Arc` so each enumerate task can own a clone.
+    let enumerator: Arc<dyn smb::ShareEnumerator> = Arc::from(enumerator);
 
-    // Optional connection-rate throttle shared across all workers (0 = unlimited).
-    let limiter = RateLimiter::per_second(cli.rate_limit);
+    // Optional connection-rate throttle shared across all workers (0 = unlimited). `Mutex`-backed,
+    // so wrap it in an `Arc` and clone a handle into each task; `acquire()` blocks, so it is only
+    // ever called inside `spawn_blocking`.
+    let limiter = Arc::new(RateLimiter::per_second(cli.rate_limit));
     if cli.rate_limit > 0.0 {
         info!(
             "rate limit: {:.3} new SMB connection(s)/sec",
@@ -725,11 +757,12 @@ fn gather_smb(
 
     // Optional enumeration checkpoint: skip hosts already enumerated in a previous run and append
     // each host's shares as it completes, so an interrupted scan can resume cheaply.
-    let checkpoint = match cli.resume.as_deref() {
+    // `Mutex`-backed (`Send + Sync`); shared into the enumerate tasks behind an `Arc`.
+    let checkpoint = Arc::new(match cli.resume.as_deref() {
         Some(path) => resume::Checkpoint::open(path)
             .with_context(|| format!("opening resume checkpoint {}", path.display()))?,
         None => resume::Checkpoint::disabled(),
-    };
+    });
     if checkpoint.cached_count() > 0 {
         info!(
             "resume: {} host(s) already enumerated, skipping",
@@ -740,14 +773,15 @@ fn gather_smb(
     // Crawl-phase checkpoint (sibling `<--resume>.crawl` file): per-host crawled files + the
     // secrets extracted from them, so a resumed scan skips re-crawling a completed host while still
     // reporting its secrets. Scoped to the pure-Rust crawl path (below).
-    let crawl_ckpt = match cli.resume.as_deref() {
+    // `Mutex`-backed (`Send + Sync`); shared into the per-host crawl tasks behind an `Arc`.
+    let crawl_ckpt = Arc::new(match cli.resume.as_deref() {
         Some(path) => {
             let cp = resume::crawl_path(path);
             resume::CrawlCheckpoint::open(&cp)
                 .with_context(|| format!("opening crawl resume checkpoint {}", cp.display()))?
         }
         None => resume::CrawlCheckpoint::disabled(),
-    };
+    });
     if crawl_ckpt.cached_count() > 0 {
         info!(
             "resume: {} host(s) already crawled, skipping crawl + secret extraction",
@@ -755,29 +789,41 @@ fn gather_smb(
         );
     }
 
-    let shares: Vec<Share> = pool.install(|| {
-        reachable
-            .par_iter()
-            .flat_map(|c| {
-                // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
-                if let Some(cached) = checkpoint.cached_shares(&c.name) {
-                    return cached;
-                }
-                limiter.acquire();
-                match enumerator.enumerate(&c.name) {
-                    Ok(s) => {
-                        checkpoint.record(&c.name, &s);
-                        s
+    // Enumerate each reachable host, at most `concurrency` connections in flight. `run_bounded`
+    // preserves input order, so flattening the per-host share lists reproduces the previous
+    // `par_iter().flat_map().collect()` ordering exactly. The per-host body (checkpoint
+    // short-circuit, `limiter.acquire()`, `enumerator.enumerate`, record/warn) is unchanged; it
+    // runs in `spawn_blocking` because it blocks and spins its own current-thread runtime.
+    let host_names: Vec<String> = reachable.iter().map(|c| c.name.clone()).collect();
+    let per_host_shares: Vec<Vec<Share>> =
+        rt.block_on(pipeline::run_bounded(host_names, concurrency, |name| {
+            let checkpoint = Arc::clone(&checkpoint);
+            let limiter = Arc::clone(&limiter);
+            let enumerator = Arc::clone(&enumerator);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
+                    if let Some(cached) = checkpoint.cached_shares(&name) {
+                        return cached;
                     }
-                    // A failed host is intentionally not recorded, so a resume retries it.
-                    Err(e) => {
-                        warn!("{}: {}", c.name, e);
-                        Vec::new()
+                    limiter.acquire();
+                    match enumerator.enumerate(&name) {
+                        Ok(s) => {
+                            checkpoint.record(&name, &s);
+                            s
+                        }
+                        // A failed host is intentionally not recorded, so a resume retries it.
+                        Err(e) => {
+                            warn!("{}: {}", name, e);
+                            Vec::new()
+                        }
                     }
-                }
-            })
-            .collect()
-    });
+                })
+                .await
+                .expect("enumerate task panicked")
+            }
+        }));
+    let shares: Vec<Share> = per_host_shares.into_iter().flatten().collect();
     info!("enumerated {} share(s)", shares.len());
 
     // 3b/3c. Crawl readable shares for files / interesting files, then extract secrets. On the
@@ -814,36 +860,54 @@ fn gather_smb(
                 .into_iter()
                 .map(|(h, n)| (h.to_string(), n))
                 .collect();
-            let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = pool.install(|| {
-                groups
-                    .par_iter()
-                    .map(|(host, names)| {
-                        // Crawled in a previous run: reuse stored files + secrets, no connect.
-                        if let Some(cached) = crawl_ckpt.cached(host) {
-                            return cached;
-                        }
-                        limiter.acquire();
-                        let crawled = if let Some(ka) = &kerb {
-                            smb::pure::crawl_host_files_kerberos(host, ka, names, &ccfg, &matcher)
-                        } else {
-                            let cred = pure_crawl_cred.as_ref().expect("pure crawl credential");
-                            smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher)
-                        };
-                        match crawled {
-                            Ok(f) => {
-                                let s = scan_for_secrets(cli, pool, &f);
-                                crawl_ckpt.record(host, &f, &s);
-                                (f, s)
+            // One task per host, at most `concurrency` in flight; `run_bounded` keeps input order,
+            // so concatenating the results matches the previous `par_iter().map().collect()` order.
+            // Each host's body (checkpoint short-circuit, `limiter.acquire()`, kerberos-vs-cred
+            // crawl, secret extraction on the rayon pool, `crawl_ckpt.record`) is unchanged; it runs
+            // in `spawn_blocking` because the crawl blocks and spins its own current-thread runtime.
+            let no_secrets = cli.no_secrets;
+            let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = rt.block_on(
+                pipeline::run_bounded(groups, concurrency, |(host, names)| {
+                    let crawl_ckpt = Arc::clone(&crawl_ckpt);
+                    let limiter = Arc::clone(&limiter);
+                    let pool = Arc::clone(pool);
+                    let ccfg = ccfg.clone();
+                    let matcher = matcher.clone();
+                    let kerb = kerb.clone();
+                    let pure_crawl_cred = pure_crawl_cred.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            // Crawled in a previous run: reuse stored files + secrets, no connect.
+                            if let Some(cached) = crawl_ckpt.cached(&host) {
+                                return cached;
                             }
-                            // A failed host is not recorded, so a resume retries it.
-                            Err(e) => {
-                                warn!("{host}: crawl: {e}");
-                                (Vec::new(), Vec::new())
+                            limiter.acquire();
+                            let crawled = if let Some(ka) = &kerb {
+                                smb::pure::crawl_host_files_kerberos(
+                                    &host, ka, &names, &ccfg, &matcher,
+                                )
+                            } else {
+                                let cred = pure_crawl_cred.as_ref().expect("pure crawl credential");
+                                smb::pure::crawl_host_files(&host, cred, &names, &ccfg, &matcher)
+                            };
+                            match crawled {
+                                Ok(f) => {
+                                    let s = scan_files_on_pool(no_secrets, &pool, &f);
+                                    crawl_ckpt.record(&host, &f, &s);
+                                    (f, s)
+                                }
+                                // A failed host is not recorded, so a resume retries it.
+                                Err(e) => {
+                                    warn!("{host}: crawl: {e}");
+                                    (Vec::new(), Vec::new())
+                                }
                             }
-                        }
-                    })
-                    .collect()
-            });
+                        })
+                        .await
+                        .expect("crawl task panicked")
+                    }
+                }),
+            );
             let mut files = Vec::new();
             let mut secrets = Vec::new();
             for (f, s) in per_host {
@@ -855,12 +919,30 @@ fn gather_smb(
             // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer,
             // then extract secrets by reading from the UNC path on demand (no crawl checkpoint —
             // the live filesystem is re-read on resume, unlike the pure path's in-session bytes).
-            let files: Vec<FileEntry> = pool.install(|| {
-                shares
-                    .par_iter()
-                    .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
-                    .collect()
-            });
+            // One task per share, at most `concurrency` in flight; `run_bounded` keeps input order,
+            // so flattening reproduces the previous `par_iter().flat_map().collect()` ordering. No
+            // `limiter.acquire()` here — the native path never throttled the OS-UNC crawl. The
+            // single trailing `scan_for_secrets` over all files is preserved unchanged.
+            let share_targets: Vec<(String, String)> = shares
+                .iter()
+                .map(|s| (s.computer.clone(), s.name.clone()))
+                .collect();
+            let per_share: Vec<Vec<FileEntry>> = rt.block_on(pipeline::run_bounded(
+                share_targets,
+                concurrency,
+                |(computer, name)| {
+                    let ccfg = ccfg.clone();
+                    let matcher = matcher.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crawl::crawl_share(&computer, &name, &ccfg, &matcher)
+                        })
+                        .await
+                        .expect("crawl_share task panicked")
+                    }
+                },
+            ));
+            let files: Vec<FileEntry> = per_share.into_iter().flatten().collect();
             let secrets = scan_for_secrets(cli, pool, &files);
             (files, secrets)
         };
