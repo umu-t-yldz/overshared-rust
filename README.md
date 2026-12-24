@@ -4,17 +4,24 @@ A cross-platform Rust rewrite of ShareMapper: discover Active Directory computer
 SMB shares and their ACLs, crawl readable shares, recover credentials from the files found,
 flag excessive-privilege / high-risk exposures, and produce a self-contained interactive report.
 
-> **Status: broad working core.** Discovery, SMB share + ACL enumeration (two backends),
-> recursive crawling, a 57-parser secret-extraction engine with known-key crypto and offline
-> DPAPI decryption, post-scan insights, an interactive HTML dashboard, modern CSV + JSON output,
-> and a legacy PowerHuntShares-compatible export are all implemented and verified against a live
-> Windows Server 2025 — including the pure-Rust backend authenticating (NTLMv2 + **pass-the-hash**),
-> negotiating **SMB 3.1.1**, signing against a **signing-required** host, and **AES-128-GCM
-> encrypting** (auto-engaging on encrypt-required shares). The pure-Rust backend is also
-> **verified against a real `lab.local` domain controller** — discovering domain computers over
-> **LDAPS**, enumerating the DC's shares with mandatory signing, and resolving **every** ACL SID to
-> a name (well-known RIDs statically, custom domain principals via a live MS-LSAT `LsarLookupSids`
-> lookup over `\lsarpc`). See the roadmap for what remains (Kerberos, MS-BKRP).
+> **Status: 1.0 — production-ready core, live-verified against a real Windows Server 2025 domain
+> controller.** Discovery, SMB share + ACL enumeration (two backends), recursive crawling, a
+> 57-parser secret-extraction engine with known-key crypto and offline DPAPI decryption, post-scan
+> insights, an interactive HTML dashboard (with an optional pan/zoom/drag ShareGraph), modern CSV +
+> JSON output, and a legacy PowerHuntShares-compatible export — all implemented and verified. The
+> pure-Rust backend authenticates (NTLMv2 + **pass-the-hash**), negotiates **SMB 3.1.1**, signs
+> against a **signing-required** host, and **AES-128-GCM encrypts** (auto-engaging on
+> encrypt-required shares); against the `lab.local` DC it discovers domain computers, enumerates
+> the DC's shares with mandatory signing, and resolves **every** ACL SID to a name (well-known RIDs
+> statically, custom domain principals via live MS-LSAT `LsarLookupSids` over `\lsarpc`).
+>
+> The **pure-Rust Kerberos stack (`sm-krb`)** is complete and live-verified end-to-end: AES
+> etype 17/18 crypto, AS-REQ/TGS-REQ, SPNEGO AP-REQ, `--kerberos` SMB auth, **pass-the-ticket**
+> (`.kirbi`), **pass-the-key** (`--aes-key`), **Kerberoasting**, **AS-REP roasting**, a **ccache**
+> (`KRB5CCNAME`) parser, **delegation discovery**, **GSS-SPNEGO sealed LDAP over 389**
+> (`--ldap-seal`, no LDAPS needed), **DCERPC packet privacy** (Kerberos sign+seal over named
+> pipes), and **MS-BKRP** domain backup public-key retrieval — all against the live DC. See
+> `PROGRESS.md` for the full chunk log and `PLAN.md` for the roadmap beyond 1.0.
 
 ## Pipeline
 
