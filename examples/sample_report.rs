@@ -1,15 +1,15 @@
-//! Generate a full ShareMapper dashboard from synthetic data — no network, no credentials.
+//! Generate a full overShared dashboard from synthetic data — no network, no credentials.
 //!
 //! Useful for eyeballing the HTML report (cards, insights, the ShareGraph relationship graph,
 //! the exposure view, and the tabbed data explorer) without running a real scan.
 //!
-//! Usage: `cargo run -p sharemapper --example sample_report -- [output-dir]`  (default: ./sample-report)
+//! Usage: `cargo run -p overshared --example sample_report -- [output-dir]`  (default: ./sample-report)
 
-use sharemapper::model::{
+use overshared::model::{
     AccessType, Computer, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding, Share,
     ShareAcl,
 };
-use sharemapper::report;
+use overshared::report;
 
 fn acl(computer: &str, share: &str, identity: &str, perms: &str) -> ShareAcl {
     ShareAcl {
@@ -189,6 +189,6 @@ fn main() {
     report::write_all(dir, &results).expect("write report");
     println!(
         "wrote sample dashboard to {}",
-        dir.join("ShareMapperReport.html").display()
+        dir.join("OverSharedReport.html").display()
     );
 }

@@ -1,4 +1,4 @@
-//! Pure-Rust SMB2/3 client and (on Windows) the Win32 fast-path backend for ShareMapper.
+//! Pure-Rust SMB2/3 client and (on Windows) the Win32 fast-path backend for overShared.
 //!
 //! Build order (see `../../DESIGN.md` §5): this increment lands the runtime-free wire layer
 //! ([`wire`]) — transport framing, the SMB2 header, and NEGOTIATE. On top of it will come the

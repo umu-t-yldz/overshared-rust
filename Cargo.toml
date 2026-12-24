@@ -1,4 +1,4 @@
-# The project is a Cargo workspace. The original single-crate `sharemapper` package stays
+# The project is a Cargo workspace. The original single-crate `overshared` package stays
 # at the root (binary + current library) while the design's dedicated crates are added under
 # `crates/` and migrated into incrementally. Build everything with `cargo build`, or a single
 # crate with `cargo build -p sm-auth`.
@@ -7,14 +7,14 @@ members = ["crates/sm-auth", "crates/sm-smb", "crates/sm-secrets", "crates/sm-kr
 resolver = "2"
 
 [package]
-name = "sharemapper"
+name = "overshared"
 version = "1.0.0"
 edition = "2021"
-description = "Cross-platform SMB share discovery, enumeration and risk analysis (Rust rewrite of ShareMapper)"
+description = "Cross-platform SMB share discovery, enumeration and risk analysis (Rust rewrite of overShared)"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
-name = "sharemapper"
+name = "overshared"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! ShareMapper CLI entry point.
+//! overShared CLI entry point.
 
 use anyhow::Context;
 use clap::Parser;
@@ -6,16 +6,16 @@ use log::{info, warn};
 use rayon::prelude::*;
 use std::time::Duration;
 
-use sharemapper::analysis::{self, AnalysisConfig};
-use sharemapper::cli::Cli;
-use sharemapper::crawl;
-use sharemapper::discovery;
-use sharemapper::dpapi_resolve;
-use sharemapper::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
-use sharemapper::ratelimit::RateLimiter;
-use sharemapper::report;
-use sharemapper::resume;
-use sharemapper::smb::{self, SmbCredentials};
+use overshared::analysis::{self, AnalysisConfig};
+use overshared::cli::Cli;
+use overshared::crawl;
+use overshared::discovery;
+use overshared::dpapi_resolve;
+use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
+use overshared::ratelimit::RateLimiter;
+use overshared::report;
+use overshared::resume;
+use overshared::smb::{self, SmbCredentials};
 
 fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
@@ -276,7 +276,7 @@ fn scan_for_secrets(
         Vec::new()
     } else {
         pool.install(|| {
-            sharemapper::secrets::scan_files(files, sharemapper::secrets::DEFAULT_MAX_SECRET_FILE)
+            overshared::secrets::scan_files(files, overshared::secrets::DEFAULT_MAX_SECRET_FILE)
         })
     }
 }

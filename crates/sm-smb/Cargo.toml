@@ -2,7 +2,7 @@
 name = "sm-smb"
 version = "0.1.0"
 edition = "2021"
-description = "Pure-Rust SMB2/3 + DCERPC client and Win32 fast-path backend for ShareMapper"
+description = "Pure-Rust SMB2/3 + DCERPC client and Win32 fast-path backend for overShared"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

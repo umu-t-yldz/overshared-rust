@@ -1,6 +1,6 @@
 //! Excessive-privilege and high-risk share analysis.
 //!
-//! Ported from the original ShareMapper rules:
+//! Ported from the original overShared rules:
 //! * Excessive = an explicit ACE for a broad group (Everyone, Authenticated Users,
 //!   BUILTIN\Users, Domain Users, Domain Computers).
 //! * Certain share names are excluded from excessive analysis (print$, sysvol, ...).

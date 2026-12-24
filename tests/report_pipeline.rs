@@ -3,11 +3,11 @@
 //! file is produced and parses (CSV headers present, JSON parses, HTML carries key sections).
 //! No network, no credentials — exercises the whole reporting surface hermetically.
 
-use sharemapper::model::{
+use overshared::model::{
     AccessType, Computer, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding, Share,
     ShareAcl,
 };
-use sharemapper::report;
+use overshared::report;
 
 fn sample_results() -> ScanResults {
     let mut a = Computer::new("FS01");
@@ -105,7 +105,7 @@ fn write_all_emits_every_modern_output() {
         "insights-summary.csv",
         "insights-rollups.csv",
         "results.json",
-        "ShareMapperReport.html",
+        "OverSharedReport.html",
     ] {
         let p = dir.join(f);
         assert!(p.exists(), "missing output {f}");
@@ -119,7 +119,7 @@ fn write_all_emits_every_modern_output() {
     assert_eq!(v["findings"].as_array().unwrap().len(), 1);
 
     // The dashboard carries the data and the relationship/secret sections.
-    let html = std::fs::read_to_string(dir.join("ShareMapperReport.html")).unwrap();
+    let html = std::fs::read_to_string(dir.join("OverSharedReport.html")).unwrap();
     assert!(
         html.contains("Local*P4ssword!"),
         "decrypted secret in report"

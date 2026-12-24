@@ -1,6 +1,6 @@
-# ShareMapper (Rust) — Build Plan to Full Parity and Beyond
+# overShared (Rust) — Build Plan to Full Parity and Beyond
 
-Goal: a cross-platform Rust tool that does everything the PowerShell ShareMapper does —
+Goal: a cross-platform Rust tool that does everything the PowerShell overShared does —
 inventory SMB shares across an AD domain, collect ACLs, crawl readable shares, extract
 secrets, analyze risk, and produce the rich interactive HTML report — then exceed it on
 speed, portability, and maintainability.
@@ -197,7 +197,7 @@ Goal: the multi-page HTML dashboard, reusing the existing JS assets.
 - Scanning host: primarily Windows domain-joined, Linux attack host, or both equally?
   (Drives how much native vs libsmb effort is front-loaded.)
 - LLM fingerprinting: in scope, and which provider/endpoint?
-- Report: match the PS dashboard exactly, or restyle under the ShareMapper brand?
+- Report: match the PS dashboard exactly, or restyle under the overShared brand?
 - Output CSV schema: mirror PS filenames/columns exactly, or a cleaner schema?
 
 ---
@@ -206,4 +206,4 @@ Goal: the multi-page HTML dashboard, reusing the existing JS assets.
 A domain operator can run one command against a domain (with creds), and get: a share
 inventory with ACLs, excessive-privilege and high-risk findings, a crawl of readable shares
 with interesting files and extracted secrets, risk/exposure analytics, and the interactive
-HTML dashboard + CSVs — matching what PowerShell ShareMapper produced, on Windows and Linux.
+HTML dashboard + CSVs — matching what PowerShell overShared produced, on Windows and Linux.

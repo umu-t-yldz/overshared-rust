@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "sharemapper",
+    name = "overshared",
     version,
     about = "Cross-platform SMB share discovery and risk analysis",
     long_about = None
@@ -121,7 +121,7 @@ pub struct Cli {
     pub host_file: Option<PathBuf>,
 
     /// Output directory for CSV files and the HTML report.
-    #[arg(long, short = 'o', default_value = "sharemapper-output")]
+    #[arg(long, short = 'o', default_value = "overshared-output")]
     pub output: PathBuf,
 
     /// Number of concurrent workers for port/share checks.

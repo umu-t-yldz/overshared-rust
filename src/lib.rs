@@ -1,6 +1,6 @@
-//! ShareMapper — cross-platform SMB share discovery and risk analysis.
+//! overShared — cross-platform SMB share discovery and risk analysis.
 //!
-//! This is a Rust rewrite of the original PowerShell ShareMapper. The scan pipeline is:
+//! This is a Rust rewrite of the original PowerShell overShared. The scan pipeline is:
 //!
 //! 1. **Discover** target computers (Active Directory via LDAP, or a supplied host list).
 //! 2. **Filter** for hosts reachable on TCP/445.

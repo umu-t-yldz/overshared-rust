@@ -1,4 +1,4 @@
-//! Legacy PowerHuntShares/ShareMapper-compatible CSV export (`--compat phs`).
+//! Legacy PowerHuntShares/overShared-compatible CSV export (`--compat phs`).
 //!
 //! Emits CSVs with the exact filenames and column headers the original PowerShell tool produced,
 //! so existing downstream workflows keep working. Columns the Rust pipeline does not (yet)
@@ -50,7 +50,7 @@ pub fn write_phs(dir: &Path, r: &ScanResults) -> anyhow::Result<()> {
         .domain
         .as_deref()
         .filter(|d| !d.is_empty())
-        .unwrap_or("ShareMapper");
+        .unwrap_or("overShared");
     let p = |suffix: &str| dir.join(format!("{prefix}-{suffix}"));
     write_acls(&p("Shares-Inventory-All-ACL.csv"), r)?;
     write_interesting(&p("Shares-Interesting-Files.csv"), r)?;

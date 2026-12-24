@@ -38,7 +38,7 @@ use tokio::sync::Semaphore;
 /// // (illustrative — not run as a doctest: this target is `x86_64-pc-windows-gnu`, where
 /// // rustdoc's test harness can't locate the MinGW runtime to link. The behavior shown here
 /// // is covered by the unit tests in this module.)
-/// use sharemapper::pipeline::run_bounded;
+/// use overshared::pipeline::run_bounded;
 /// let squares = run_bounded(0..5, 2, |n| async move { n * n }).await;
 /// assert_eq!(squares, vec![0, 1, 4, 9, 16]);
 /// ```

@@ -1,6 +1,6 @@
-//! Credential model and authentication material for ShareMapper.
+//! Credential model and authentication material for overShared.
 //!
-//! This crate is the single source of truth for *how* ShareMapper authenticates, shared by
+//! This crate is the single source of truth for *how* overShared authenticates, shared by
 //! the SMB session-setup layer (`sm-smb`) and the LDAP binder (`sm-ldap`). It is deliberately
 //! dependency-free (only `zeroize`/`thiserror`) so the whole workspace can build and test the
 //! credential logic without pulling in a crypto/protocol stack. The actual NTLM / pass-the-hash

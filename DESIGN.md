@@ -1,4 +1,4 @@
-# ShareMapper (Rust) — Technical Design
+# overShared (Rust) — Technical Design
 
 Companion to `PLAN.md`. This is the engineering design: architecture, module/trait APIs,
 the SMB protocol stack, the auth subsystem, concurrency for very-large scans, the secret +
@@ -21,7 +21,7 @@ The pure-Rust SMB/auth stack is large and independently reusable, so the project
 Cargo **workspace**:
 
 ```
-shareMapper/rust/
+overShared/rust/
   Cargo.toml                      # [workspace]
   crates/
     sm-model/      core types (Computer, Share, Acl, FileEntry, Secret, Finding, Insights)
@@ -34,7 +34,7 @@ shareMapper/rust/
     sm-report/     clean schema writers + legacy PHS export + HTML dashboard
     sm-pipeline/   orchestration, scheduling, rate limiting, checkpoint/resume
   app/
-    sharemapper/   thin CLI binary (clap) wiring sm-pipeline
+    overshared/   thin CLI binary (clap) wiring sm-pipeline
 ```
 
 Rationale: clear ownership, parallel compilation, `sm-smb`/`sm-auth` reusable outside this
@@ -310,7 +310,7 @@ Two schemas from one in-memory/DB model:
 - Normalized, typed CSVs: `computers`, `shares`, `share_acls`, `files`, `interesting_files`,
   `secrets`, `findings`, `insights_*`. Stable snake_case columns, SID + resolved name, domain
   column, ISO-8601 UTC times.
-- Modern HTML dashboard (askama templates), ShareMapper-branded, reusing
+- Modern HTML dashboard (askama templates), overShared-branded, reusing
   `../../Scripts/JavaScript` (cytoscape ShareGraph, apexcharts) — restyled, responsive,
   dark/light.
 
@@ -328,7 +328,7 @@ byte-compatible.
 
 ---
 
-## 11. Config & CLI (`app/sharemapper`)
+## 11. Config & CLI (`app/overshared`)
 
 - CLI (clap) for common flags; a **config file** (TOML) for tunable rule sets: excessive
   trustees, excluded/high-risk share names, interesting-file patterns, parser toggles, rate

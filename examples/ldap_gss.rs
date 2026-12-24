@@ -2,8 +2,8 @@
 //! computers - the credentialed discovery a hardened DC otherwise refuses on 389.
 //! Usage: ldap_gss <dc-addr> <dc-fqdn> <realm> <user> <pass>
 
-use sharemapper::discovery::ldaptcp::LdapTcp;
-use sharemapper::discovery::ldapwire::{filter_equality, scope};
+use overshared::discovery::ldaptcp::LdapTcp;
+use overshared::discovery::ldapwire::{filter_equality, scope};
 use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {

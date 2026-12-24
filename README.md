@@ -1,6 +1,6 @@
-# ShareMapper (Rust)
+# overShared (Rust)
 
-A cross-platform Rust rewrite of ShareMapper: discover Active Directory computers, enumerate
+A cross-platform Rust rewrite of overShared: discover Active Directory computers, enumerate
 SMB shares and their ACLs, crawl readable shares, recover credentials from the files found,
 flag excessive-privilege / high-risk exposures, and produce a self-contained interactive report.
 
@@ -143,25 +143,25 @@ The `smb` feature (libsmbclient) is not buildable on Windows — build it on Lin
 
 ```sh
 # AD discovery over LDAP/389 (anonymous/current context)
-sharemapper --dc 10.0.0.1 --domain demo.local -o out/
+overshared --dc 10.0.0.1 --domain demo.local -o out/
 
 # AD discovery over LDAPS against a modern DC (needs TLS; it rejects unsigned 389 binds)
-sharemapper --dc 10.0.0.1 --domain demo.local --ldaps -u 'DEMO\svc' -p 'Passw0rd!' -o out/
+overshared --dc 10.0.0.1 --domain demo.local --ldaps -u 'DEMO\svc' -p 'Passw0rd!' -o out/
 #   add --ldap-insecure if the DC's LDAPS cert is self-signed / from an internal CA
 
 # Remote auth with the pure-Rust backend: password or pass-the-hash
-sharemapper --target fileserver01 -u 'DEMO\svc' -p 'Passw0rd!' -o out/
-sharemapper --target fileserver01 -u 'DEMO\svc' --nt-hash <NTHASH> -o out/
+overshared --target fileserver01 -u 'DEMO\svc' -p 'Passw0rd!' -o out/
+overshared --target fileserver01 -u 'DEMO\svc' --nt-hash <NTHASH> -o out/
 
 # Explicit target / host list (skips AD discovery)
-sharemapper --target fs01 -o out/
-sharemapper --host-file hosts.txt -o out/
+overshared --target fs01 -o out/
+overshared --host-file hosts.txt -o out/
 
 # Offline: triage a mounted/copied share with the full pipeline, no network
-sharemapper --local-path /mnt/evidence/share -o out/
+overshared --local-path /mnt/evidence/share -o out/
 
 # Also emit legacy PowerHuntShares-compatible CSVs alongside the modern output
-sharemapper --target fs01 -u user -p pass --compat phs -o out/
+overshared --target fs01 -u user -p pass --compat phs -o out/
 ```
 
 ### Flags
@@ -180,18 +180,18 @@ enumeration phase is cached in `<file>` and, on the pure-Rust crawl path, the cr
 secrets are cached in a sibling `<file>.crawl` — a fully-cached host is replayed with no
 re-authentication, and its secrets survive even though file content is never serialized),
 `--compat phs`, `--fail-on <none|read|write|high>` (exit 2 for CI gating), `-o/--output`.
-See `sharemapper --help`.
+See `overshared --help`.
 
 ### Outputs (in `--output`)
 
 `computers.csv`, `share-acls.csv`, `share-files.csv`, `interesting-files.csv`, `findings.csv`,
 `secrets.csv`, `insights-summary.csv`, `insights-rollups.csv`, `results.json` (full structured
-dump), and `ShareMapperReport.html` (interactive dashboard: summary cards, insight bar-rollups, a
+dump), and `OverSharedReport.html` (interactive dashboard: summary cards, insight bar-rollups, a
 **ShareGraph** force-directed `computer → share → trustee` relationship graph (dep-free SVG), an
 exposure-by-trustee view, a **prioritised remediation-guidance** section, and searchable/sortable
 Findings / Shares&ACLs / Interesting-Files / Secrets / Computers tabs). Generate a sample dashboard
 from synthetic data with
-`cargo run -p sharemapper --example sample_report`. With
+`cargo run -p overshared --example sample_report`. With
 `--compat phs`: `<domain>-Shares-Inventory-All-ACL.csv`, `-Shares-Extracted-Secrets.csv`,
 `-Shares-Interesting-Files.csv`, and the `-Shares-Inventory-Excessive-Privileges[-Read|-Write|-HighRisk].csv` set.
 
@@ -216,7 +216,7 @@ from synthetic data with
 
 | Crate / module | Responsibility |
 |---|---|
-| `sharemapper` (root) | CLI, pipeline, model, analysis, crawl, insights, fingerprint, report (CSV/HTML/JSON/compat) |
+| `overshared` (root) | CLI, pipeline, model, analysis, crawl, insights, fingerprint, report (CSV/HTML/JSON/compat) |
 | `crates/sm-auth` | Credential model (password / NT-hash / Kerberos), zeroizing secrets, lockout guard |
 | `crates/sm-smb` | Pure-Rust SMB2/3 client: wire, transport, NTLM, session, **signing** (`sign`), DCERPC, srvsvc, SD/ACL parsing, ops, `client::{enumerate_host, crawl_host}` |
 | `crates/sm-secrets` | Secret-parser framework, 57 parsers, known-key crypto, offline DPAPI (`dpapi`) |

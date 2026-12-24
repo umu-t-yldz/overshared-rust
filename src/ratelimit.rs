@@ -1,6 +1,6 @@
 //! A token-bucket rate limiter for throttling outbound SMB connections.
 //!
-//! Engagements often need to cap how fast ShareMapper opens new sessions — to stay under
+//! Engagements often need to cap how fast overShared opens new sessions — to stay under
 //! detection thresholds, or to avoid tripping account lockout when authenticating to many hosts.
 //! [`RateLimiter::acquire`] blocks a worker until a token is available, smoothing the connection
 //! rate across the rayon pool. The token accounting is a pure function of wall-clock time, so it

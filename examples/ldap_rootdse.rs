@@ -1,8 +1,8 @@
 //! Live check: anonymous rootDSE read over plaintext LDAP 389, exercising the pure-Rust
 //! ldapwire codec + ldaptcp transport against a real DC. Usage: ldap_rootdse <host> [port]
 
-use sharemapper::discovery::ldaptcp::LdapTcp;
-use sharemapper::discovery::ldapwire::{filter_present, scope};
+use overshared::discovery::ldaptcp::LdapTcp;
+use overshared::discovery::ldapwire::{filter_present, scope};
 use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {

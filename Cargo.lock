@@ -1033,6 +1033,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "overshared"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "csv",
+ "env_logger",
+ "ldap3",
+ "log",
+ "pavao",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sm-auth",
+ "sm-krb",
+ "sm-secrets",
+ "sm-smb",
+ "thiserror 1.0.69",
+ "tokio",
+ "windows-sys",
+]
+
+[[package]]
 name = "pavao"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1327,30 +1351,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "sharemapper"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "csv",
- "env_logger",
- "ldap3",
- "log",
- "pavao",
- "rayon",
- "serde",
- "serde_json",
- "sm-auth",
- "sm-krb",
- "sm-secrets",
- "sm-smb",
- "thiserror 1.0.69",
- "tokio",
- "windows-sys",
 ]
 
 [[package]]

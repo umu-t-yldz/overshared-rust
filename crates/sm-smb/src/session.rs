@@ -37,7 +37,7 @@ pub enum SessionError {
 
 type Result<T> = std::result::Result<T, SessionError>;
 
-const WORKSTATION: &str = "SHAREMAPPER";
+const WORKSTATION: &str = "OVERSHARED";
 
 /// Extract the NT hash + principal from a credential for the NTLM path.
 fn ntlm_material(cred: &Credential) -> Result<([u8; 16], String, String)> {

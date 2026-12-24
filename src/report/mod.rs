@@ -21,7 +21,7 @@ pub fn write_all(dir: &Path, results: &ScanResults) -> anyhow::Result<()> {
     let insights = crate::insights::compute(results);
     csvout::write_insights_summary(&dir.join("insights-summary.csv"), &insights)?;
     csvout::write_insights_rollups(&dir.join("insights-rollups.csv"), &insights)?;
-    html::write_report(&dir.join("ShareMapperReport.html"), results)?;
+    html::write_report(&dir.join("OverSharedReport.html"), results)?;
     // Full structured dump for programmatic consumers (other tools / agents).
     write_json(&dir.join("results.json"), results)?;
     Ok(())
