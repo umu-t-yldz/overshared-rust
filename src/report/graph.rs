@@ -3,9 +3,10 @@
 //! Findings describe "trustee T can reach computer C's share S at risk R". This module turns that
 //! into a `computer → share → trustee` node/edge graph, computes a **deterministic**
 //! force-directed layout (Fruchterman–Reingold, fixed seed and iteration count — same input always
-//! yields the same picture), and renders a static inline `<svg>`. No JavaScript and no external
-//! assets, so it opens offline and is fully unit-testable (no browser needed to verify the layout
-//! or the emitted markup).
+//! yields the same picture), and renders a static inline `<svg>`. No external assets, so it opens
+//! offline and is fully unit-testable (no browser needed to verify the layout or the emitted
+//! markup). A small optional vanilla-JS layer adds pan/zoom and node dragging as progressive
+//! enhancement — with scripting off, the static SVG is the full, identical fallback.
 
 use crate::model::{Finding, RiskLevel};
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,15 +238,23 @@ pub(crate) fn render_sharegraph(findings: &[Finding]) -> String {
         h = H as u32,
     );
 
-    // Edges first (under the nodes).
+    // Everything lives in a viewport group so the optional JS layer can pan/zoom via one transform;
+    // with no JS the group has no transform and renders identically (static fallback).
+    svg.push_str("<g class=\"gvp\">");
+
+    // Edges first (under the nodes). `data-a`/`data-b` let the JS drag handler move the right
+    // endpoints when a node is dragged.
     for e in &g.edges {
         let (x1, y1) = pos[e.a];
         let (x2, y2) = pos[e.b];
         let width = if e.sev == 3 { 1.0 } else { 2.0 };
         let _ = write!(
             svg,
-            "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
+            "<line class=\"ge\" data-a=\"{a}\" data-b=\"{b}\" \
+             x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
              stroke=\"{col}\" stroke-width=\"{width}\" stroke-opacity=\"0.6\"/>",
+            a = e.a,
+            b = e.b,
             col = edge_color(e.sev),
         );
     }
@@ -261,8 +270,9 @@ pub(crate) fn render_sharegraph(findings: &[Finding]) -> String {
         };
         let _ = write!(
             svg,
-            "<g class=\"gn\"><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{r}\" fill=\"{fill}\" \
-             stroke=\"#fff\" stroke-width=\"1.5\"><title>{kind}: {full}</title></circle>\
+            "<g class=\"gn\" data-node=\"{i}\"><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{r}\" \
+             fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"1.5\">\
+             <title>{kind}: {full}</title></circle>\
              <text x=\"{tx:.1}\" y=\"{ty:.1}\" class=\"gl\">{short}</text></g>",
             kind = kind_label,
             full = esc(&node.label),
@@ -272,7 +282,7 @@ pub(crate) fn render_sharegraph(findings: &[Finding]) -> String {
         );
     }
 
-    svg.push_str("</svg>");
+    svg.push_str("</g></svg>");
 
     let legend = "<div class=\"glegend\">\
         <span><i style=\"background:#07142A\"></i>Computer</span>\
@@ -282,10 +292,29 @@ pub(crate) fn render_sharegraph(findings: &[Finding]) -> String {
         <span><i style=\"background:#E8640C\"></i>Write</span>\
         <span><i style=\"background:#C9A227\"></i>Read</span></div>";
 
+    // Optional progressive-enhancement layer: pan (drag background), zoom (wheel), and node drag.
+    // Pure vanilla JS, no deps; selects the static SVG and transforms the `gvp` viewport group.
+    // Absent scripting, none of this runs and the static SVG above stands on its own.
+    let script = "<script>(function(){\
+var svg=document.querySelector('svg.sharegraph');if(!svg)return;\
+var vp=svg.querySelector('g.gvp');if(!vp)return;\
+var s=1,tx=0,ty=0;\
+function apply(){vp.setAttribute('transform','translate('+tx+' '+ty+') scale('+s+')');}\
+function pt(e){var p=svg.createSVGPoint();p.x=e.clientX;p.y=e.clientY;return p.matrixTransform(svg.getScreenCTM().inverse());}\
+svg.style.cursor='grab';svg.style.touchAction='none';\
+svg.addEventListener('wheel',function(e){e.preventDefault();var q=pt(e);var lx=(q.x-tx)/s,ly=(q.y-ty)/s;var f=e.deltaY<0?1.1:1/1.1;var ns=Math.max(0.2,Math.min(8,s*f));tx=q.x-lx*ns;ty=q.y-ly*ns;s=ns;apply();},{passive:false});\
+var d=null;\
+svg.addEventListener('pointerdown',function(e){var gn=e.target.closest('g.gn');var q=pt(e);if(gn){d={t:'n',el:gn,i:gn.getAttribute('data-node'),x:q.x,y:q.y};}else{d={t:'p',x:q.x,y:q.y,tx:tx,ty:ty};svg.style.cursor='grabbing';}try{svg.setPointerCapture(e.pointerId);}catch(_){}});\
+svg.addEventListener('pointermove',function(e){if(!d)return;var q=pt(e);if(d.t==='p'){tx=d.tx+(q.x-d.x);ty=d.ty+(q.y-d.y);apply();return;}var dx=(q.x-d.x)/s,dy=(q.y-d.y)/s;d.x=q.x;d.y=q.y;var c=d.el.querySelector('circle'),t=d.el.querySelector('text');var cx=parseFloat(c.getAttribute('cx'))+dx,cy=parseFloat(c.getAttribute('cy'))+dy;c.setAttribute('cx',cx);c.setAttribute('cy',cy);t.setAttribute('x',parseFloat(t.getAttribute('x'))+dx);t.setAttribute('y',parseFloat(t.getAttribute('y'))+dy);vp.querySelectorAll('line.ge[data-a=\"'+d.i+'\"]').forEach(function(l){l.setAttribute('x1',cx);l.setAttribute('y1',cy);});vp.querySelectorAll('line.ge[data-b=\"'+d.i+'\"]').forEach(function(l){l.setAttribute('x2',cx);l.setAttribute('y2',cy);});});\
+function end(e){if(d){d=null;svg.style.cursor='grab';try{svg.releasePointerCapture(e.pointerId);}catch(_){}}}\
+svg.addEventListener('pointerup',end);svg.addEventListener('pointercancel',end);\
+})();</script>";
+
     format!(
-        "<h2>Share graph</h2><div class=\"graph-wrap\">{svg}{legend}</div>\
+        "<h2>Share graph</h2><div class=\"graph-wrap\">{svg}{legend}{script}</div>\
          <p class=\"ghint\">Who can reach what: computers, the shares they host, and the broad \
-         trustees that can read or write them. Hover a node for its full name.</p>"
+         trustees that can read or write them. Hover a node for its full name; drag a node to \
+         rearrange, scroll to zoom, drag the background to pan.</p>"
     )
 }
 
@@ -403,5 +432,22 @@ mod tests {
         assert_eq!(html.matches("<line").count(), 2);
         // Three node circles.
         assert_eq!(html.matches("<circle").count(), 3);
+    }
+
+    #[test]
+    fn interactive_layer_is_wired() {
+        let findings = vec![fnd("fs1", "data", "Everyone", RiskLevel::ExcessiveRead)];
+        let html = render_sharegraph(&findings);
+        // Viewport group the JS transforms for pan/zoom, with the static SVG as the fallback.
+        assert!(html.contains("<g class=\"gvp\">"));
+        // Edges carry endpoint node ids and nodes carry their index, so the drag handler can move
+        // the right line endpoints.
+        assert!(html.contains("data-a=\"") && html.contains("data-b=\""));
+        assert!(html.contains("data-node=\""));
+        // Exactly one enhancement script is emitted.
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert_eq!(html.matches("</script>").count(), 1);
+        // The script must not break the structural counts the static fallback relies on.
+        assert_eq!(html.matches("</svg>").count(), 1);
     }
 }
