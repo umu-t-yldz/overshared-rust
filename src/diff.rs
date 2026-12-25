@@ -10,8 +10,10 @@
 //! report that "a new `gpp-cpassword` appeared on `\\HOST\Share\file`".
 
 use crate::model::ScanResults;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// A host that gained or lost presence in the scan inventory.
 pub type HostRef = String;
@@ -73,16 +75,22 @@ pub struct ScanDiff {
     pub removed_secrets: Vec<SecretRef>,
 }
 
-/// Non-displayable field separator used when building canonical comparison keys — a value that
-/// cannot occur inside a host/share/identity/path string.
-const SEP: char = '\u{1}';
+// Comparison keys are *structured tuples* of the identifying fields (not a delimiter-joined
+// string), so no in-band separator can ever shift a key boundary — a share/identity/path that
+// happens to contain any byte, control characters included, still keys unambiguously.
+//
+// The maps are set-keyed *by design*: two entries that share a key (e.g. a share with two
+// byte-identical ACEs, or two secrets in one file with the same kind+username) collapse to one, so
+// the diff reports drift at the granularity of the key, not per-duplicate counts. This keeps the
+// drift signal ("an `Everyone:Read` ACE exists" / "a `connection-string` for `svc` exists here")
+// stable and is the intended behavior.
 
 /// Keyed difference of two maps: returns `(added, removed)` where `added` are values whose key is
 /// only in `current` and `removed` are values whose key is only in `baseline`. Order is the
 /// deterministic key order of the input [`BTreeMap`]s.
-fn diff_maps<T: Clone>(
-    baseline: &BTreeMap<String, T>,
-    current: &BTreeMap<String, T>,
+fn diff_maps<K: Ord, T: Clone>(
+    baseline: &BTreeMap<K, T>,
+    current: &BTreeMap<K, T>,
 ) -> (Vec<T>, Vec<T>) {
     let added = current
         .iter()
@@ -104,12 +112,12 @@ fn host_map(r: &ScanResults) -> BTreeMap<String, HostRef> {
         .collect()
 }
 
-fn share_map(r: &ScanResults) -> BTreeMap<String, ShareRef> {
+fn share_map(r: &ScanResults) -> BTreeMap<(String, String), ShareRef> {
     r.shares
         .iter()
         .map(|s| {
             (
-                format!("{}{SEP}{}", s.computer, s.name),
+                (s.computer.clone(), s.name.clone()),
                 ShareRef {
                     computer: s.computer.clone(),
                     share: s.name.clone(),
@@ -119,14 +127,18 @@ fn share_map(r: &ScanResults) -> BTreeMap<String, ShareRef> {
         .collect()
 }
 
-fn acl_map(r: &ScanResults) -> BTreeMap<String, AclRef> {
+#[allow(clippy::type_complexity)]
+fn acl_map(r: &ScanResults) -> BTreeMap<(String, String, String, String, String), AclRef> {
     let mut m = BTreeMap::new();
     for s in &r.shares {
         for a in &s.acls {
             let access = a.access_type.to_string();
-            let key = format!(
-                "{}{SEP}{}{SEP}{}{SEP}{}{SEP}{}",
-                a.computer, a.share_name, a.identity, a.permissions, access
+            let key = (
+                a.computer.clone(),
+                a.share_name.clone(),
+                a.identity.clone(),
+                a.permissions.clone(),
+                access.clone(),
             );
             m.insert(
                 key,
@@ -143,7 +155,7 @@ fn acl_map(r: &ScanResults) -> BTreeMap<String, AclRef> {
     m
 }
 
-fn finding_map(r: &ScanResults) -> BTreeMap<String, FindingRef> {
+fn finding_map(r: &ScanResults) -> BTreeMap<(String, String, String, String), FindingRef> {
     // Keyed on (host, share, identity, risk) — not the reason text — so a finding is "the same"
     // across runs even if the human-readable reason is reworded; the reason is still carried for
     // display.
@@ -151,9 +163,11 @@ fn finding_map(r: &ScanResults) -> BTreeMap<String, FindingRef> {
         .iter()
         .map(|f| {
             let risk = f.risk.to_string();
-            let key = format!(
-                "{}{SEP}{}{SEP}{}{SEP}{}",
-                f.computer, f.share_name, f.identity, risk
+            let key = (
+                f.computer.clone(),
+                f.share_name.clone(),
+                f.identity.clone(),
+                risk.clone(),
             );
             (
                 key,
@@ -169,18 +183,18 @@ fn finding_map(r: &ScanResults) -> BTreeMap<String, FindingRef> {
         .collect()
 }
 
-fn secret_map(r: &ScanResults) -> BTreeMap<String, SecretRef> {
+#[allow(clippy::type_complexity)]
+fn secret_map(r: &ScanResults) -> BTreeMap<(String, String, String, String, String), SecretRef> {
     // Location + kind + username key. The secret VALUE is never part of the key or the ref.
     r.secrets
         .iter()
         .map(|s| {
-            let key = format!(
-                "{}{SEP}{}{SEP}{}{SEP}{}{SEP}{}",
-                s.computer,
-                s.share_name,
-                s.relative_path,
-                s.kind,
-                s.username.as_deref().unwrap_or("")
+            let key = (
+                s.computer.clone(),
+                s.share_name.clone(),
+                s.relative_path.clone(),
+                s.kind.clone(),
+                s.username.clone().unwrap_or_default(),
             );
             (
                 key,
@@ -194,6 +208,32 @@ fn secret_map(r: &ScanResults) -> BTreeMap<String, SecretRef> {
             )
         })
         .collect()
+}
+
+/// Load a baseline [`ScanResults`] for diffing from `path` — either a `results.json` file or an
+/// output directory containing one.
+///
+/// **Call this before writing the current scan's output.** If `--diff` points at the same
+/// directory as `--output`, writing the report first would overwrite the baseline `results.json`
+/// with the current scan, and the diff would compare the current scan against itself. Errors
+/// (missing / unparseable baseline) are intended to be downgraded by the caller to a skipped-diff
+/// warning, never fatal.
+pub fn load_baseline(path: &Path) -> anyhow::Result<ScanResults> {
+    let file = if path.is_dir() {
+        path.join("results.json")
+    } else {
+        path.to_path_buf()
+    };
+    if !file.exists() {
+        anyhow::bail!(
+            "baseline {} not found (first run? nothing to diff against)",
+            file.display()
+        );
+    }
+    let f = std::fs::File::open(&file)
+        .with_context(|| format!("opening baseline {}", file.display()))?;
+    serde_json::from_reader(std::io::BufReader::new(f))
+        .with_context(|| format!("parsing baseline {}", file.display()))
 }
 
 /// Compute the share-exposure drift from `baseline` to `current`.
@@ -336,12 +376,15 @@ fn secret_detail(s: &SecretRef) -> String {
     )
 }
 
-/// Minimal RFC-4180 CSV field quoting (quote when the value contains a comma, quote, or newline).
+/// Emit a CSV field: first neutralize spreadsheet formula injection (a leading `= + - @` / control
+/// char is prefixed with `'` — see [`crate::util::csv_sanitize`]), then apply minimal RFC-4180
+/// quoting (quote when the value contains a comma, quote, CR, or LF).
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let safe = crate::util::csv_sanitize(s);
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        s.to_string()
+        safe.into_owned()
     }
 }
 
@@ -527,6 +570,26 @@ mod tests {
             d.added_findings.is_empty() && d.removed_findings.is_empty(),
             "a reword must not register as finding drift"
         );
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_injection_from_scanned_data() {
+        // A share whose name is attacker-controlled SMB data starting with `=` must not survive
+        // into the CSV as a live formula.
+        let base = results(vec!["HOST1"], vec![]);
+        let curr = results(
+            vec!["HOST1"],
+            vec![share("HOST1", "=HYPERLINK(\"http://evil\",\"x\")", vec![])],
+        );
+        let d = diff(&base, &curr);
+        let csv = d.to_csv();
+        // The dangerous cell is defused with a leading single quote (and quoted for the comma).
+        assert!(
+            csv.contains("\"'=HYPERLINK(\"\"http://evil\"\",\"\"x\"\")\""),
+            "formula-leading share name must be prefixed with ' in the CSV; got: {csv}"
+        );
+        // The raw, un-prefixed formula must not appear.
+        assert!(!csv.contains(",=HYPERLINK"), "raw formula leaked: {csv}");
     }
 
     #[test]
