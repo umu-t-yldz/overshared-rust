@@ -9,7 +9,7 @@ use crate::model::{RiskLevel, ScanResults};
 use std::fmt::Write as _;
 use std::path::Path;
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

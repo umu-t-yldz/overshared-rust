@@ -9,6 +9,10 @@
 //! credential driver, not also a generic high-risk one) and always lines up with the recommended
 //! actions. It is a *relative* attack-surface indicator for SMB shares, deliberately scoped to
 //! share exposure, not a domain-wide risk measure.
+//!
+//! The summary is rendered two ways from the same inputs: [`exec_summary`] (Markdown) and its
+//! standalone, print/email-friendly HTML twin [`exec_summary_html`]. Both are counts-and-guidance
+//! only — no recovered secret value ever reaches either (they take `&PostureScore` + `&Insights`).
 
 use crate::insights::{human_bytes, Insights};
 use std::fmt::Write;
@@ -244,6 +248,188 @@ pub fn exec_summary(ps: &PostureScore, ins: &Insights, trend: Option<i16>) -> St
     out
 }
 
+/// CSS for the standalone executive-summary page. A plain string (single braces, so it is *not*
+/// inside a `format!` literal); the palette and the `.posture` / `.grade-*` / `.cards` / `.card` /
+/// `h2` classes are copied from the interactive dashboard, with a one-page `.page`/`.brand`/
+/// `.trend*` / `table.drivers` / `ol.rem` / `footer` layout and a print block added on top.
+// keep in sync with report/html.rs
+const EXEC_CSS: &str = "\
+body{margin:0;font-family:\"Segoe UI\",Lucida,Grande,sans-serif;color:#333;background:#f4f6f8}\
+.page{max-width:820px;margin:24px auto;padding:0 18px}\
+.brand{font-weight:700;font-size:16px;letter-spacing:1px;color:#07142A;display:block;margin-bottom:14px}\
+.brand .accent{color:#F56A00}\
+.brand .sub{font-weight:400;letter-spacing:0;color:#9aa5ad;margin-left:6px}\
+.posture{display:flex;align-items:center;gap:20px;background:#fff;border:1px solid #e2e6ea;border-radius:8px;padding:16px 22px;margin-bottom:22px;border-left:6px solid #F56A00}\
+.posture .grade{font-size:38px;font-weight:800;width:62px;height:62px;display:flex;align-items:center;justify-content:center;border-radius:10px;color:#fff;flex:0 0 auto}\
+.posture .pbody{flex:1}\
+.posture .pscore{font-size:15px;font-weight:700;color:#07142A}\
+.posture .phead{font-size:13px;color:#444;margin:4px 0 6px}\
+.trend{font-size:13px;font-weight:600}\
+.trend-up{color:#CE112D}\
+.trend-down{color:#2E7D32}\
+.trend-flat{color:#666}\
+.grade-A{background:#2E7D32}\
+.grade-B{background:#6AA84F}\
+.grade-C{background:#C9A227}\
+.grade-D{background:#E8640C}\
+.grade-F{background:#CE112D}\
+h2{color:#07142A;font-size:16px;margin:4px 0 10px}\
+table.drivers{width:100%;border-collapse:collapse;margin-bottom:22px}\
+table.drivers th,table.drivers td{text-align:left;padding:6px 10px;font-size:13px;border-bottom:1px solid #e2e6ea}\
+table.drivers th.num,table.drivers td.num{text-align:right}\
+p.none{font-size:13px;color:#555;margin:0 0 22px}\
+.cards{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:22px}\
+.card{background:#fff;border:1px solid #e2e6ea;border-radius:8px;padding:16px 20px;min-width:120px;flex:1}\
+.card .n{font-size:28px;font-weight:700}\
+.card .l{font-size:12px;color:#777;text-transform:uppercase;letter-spacing:.5px}\
+.card .d{font-size:11px;color:#777}\
+ol.rem{padding-left:22px;margin:0 0 18px}\
+ol.rem li{margin-bottom:10px}\
+ol.rem .ct{color:#777;font-size:12px}\
+ol.rem li div{font-size:13px;color:#444;line-height:1.5;margin-top:2px}\
+footer{font-size:11px;color:#888}\
+@media print{body{background:#fff}.page{max-width:none;margin:0}.posture,.card,ol.rem li,tr{break-inside:avoid;page-break-inside:avoid}.grade{-webkit-print-color-adjust:exact;print-color-adjust:exact;border:2px solid #333}@page{margin:14mm}}\
+";
+
+/// Render the executive summary as a single, self-contained HTML page — the print/email-friendly
+/// twin of [`exec_summary`]. One file, no JavaScript and no external assets, so it opens and prints
+/// anywhere offline: posture score + A–F grade badge, headline, scoring drivers, scan at a glance,
+/// prioritized remediation, and the trend vs the last scan. Counts and guidance only — no secret
+/// value ever reaches the page (the inputs are `&PostureScore` + `&Insights`, neither of which
+/// carries a recovered secret). Every dynamic string is HTML-escaped; all attributes are
+/// double-quoted (the escaper does not touch `'`).
+pub fn exec_summary_html(ps: &PostureScore, ins: &Insights, trend: Option<i16>) -> String {
+    use crate::report::html::esc;
+    let s = &ins.summary;
+
+    // Never interpolate an unchecked char into the class attribute: constrain the grade to A–F.
+    let g = match ps.grade {
+        'A' | 'B' | 'C' | 'D' => ps.grade,
+        _ => 'F',
+    };
+
+    // Trend row: rendered only when a baseline was diffed. Direction class from the sign; the text
+    // reuses `trend_clause` so arrows/wording match the Markdown and console exactly.
+    let trend_section = match trend {
+        Some(d) => {
+            let cls = if d > 0 {
+                "trend-up"
+            } else if d < 0 {
+                "trend-down"
+            } else {
+                "trend-flat"
+            };
+            format!(
+                "<div class=\"trend {}\">{}</div>",
+                cls,
+                esc(&trend_clause(trend))
+            )
+        }
+        None => String::new(),
+    };
+
+    // Scoring drivers: a table, or an empty-state line when there are no excessive-exposure findings.
+    let drivers_section = if ps.drivers.is_empty() {
+        "<p class=\"none\">No excessive-exposure findings.</p>".to_string()
+    } else {
+        let mut rows = String::new();
+        for d in &ps.drivers {
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">+{}</td></tr>",
+                esc(&d.category),
+                d.count,
+                d.points
+            );
+        }
+        format!(
+            "<table class=\"drivers\"><thead><tr><th>Category</th>\
+             <th class=\"num\">Findings</th><th class=\"num\">Points</th></tr></thead>\
+             <tbody>{rows}</tbody></table>"
+        )
+    };
+
+    // Scan at a glance: six count tiles (numbers formatted directly; no dynamic strings here).
+    let mut cards = String::new();
+    let _ = write!(
+        cards,
+        "<div class=\"cards\">\
+         <div class=\"card\"><div class=\"n\">{hosts}</div><div class=\"l\">Hosts</div>\
+         <div class=\"d\">{reach} reachable on 445</div></div>\
+         <div class=\"card\"><div class=\"n\">{shares}</div><div class=\"l\">Shares</div>\
+         <div class=\"d\">{non_default} non-default</div></div>\
+         <div class=\"card\"><div class=\"n\">{findings}</div><div class=\"l\">Findings</div>\
+         <div class=\"d\">{high} high-risk &middot; {write} excessive-write &middot; \
+         {read} excessive-read &middot; {hwf} host(s)</div></div>\
+         <div class=\"card\"><div class=\"n\">{secrets}</div><div class=\"l\">Secrets recovered</div>\
+         <div class=\"d\">{plaintext} plaintext</div></div>\
+         <div class=\"card\"><div class=\"n\">{ifiles}</div><div class=\"l\">Interesting files</div></div>\
+         <div class=\"card\"><div class=\"n\">{data}</div><div class=\"l\">Data over-exposed</div>\
+         <div class=\"d\">across {files} file(s)</div></div>\
+         </div>",
+        hosts = s.computers_total,
+        reach = s.computers_reachable,
+        shares = s.shares_total,
+        non_default = s.shares_non_default,
+        findings = s.findings_total,
+        high = s.findings_high_risk,
+        write = s.findings_excessive_write,
+        read = s.findings_excessive_read,
+        hwf = s.computers_with_findings,
+        secrets = s.secrets_total,
+        plaintext = s.secrets_plaintext,
+        ifiles = s.interesting_files,
+        data = esc(&human_bytes(s.bytes_exposed)),
+        files = s.files_exposed,
+    );
+
+    // Prioritized remediation: rendered only when there is something to act on.
+    let recs = crate::report::remediation::recommendations(ins);
+    let remediation_section = if recs.is_empty() {
+        String::new()
+    } else {
+        let mut items = String::new();
+        for r in &recs {
+            let _ = write!(
+                items,
+                "<li><strong>{}</strong> <span class=\"ct\">({} finding(s))</span>\
+                 <div>{}</div></li>",
+                esc(&r.category),
+                r.count,
+                esc(r.action)
+            );
+        }
+        format!("<h2>Prioritized remediation</h2><ol class=\"rem\">{items}</ol>")
+    };
+
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>overShared — Executive Summary</title><style>{css}</style></head>\
+         <body><div class=\"page\">\
+         <header class=\"brand\">over<span class=\"accent\">Shared</span> \
+         <span class=\"sub\">Executive Summary</span></header>\
+         <section class=\"posture\"><div class=\"grade grade-{g}\">{g}</div>\
+         <div class=\"pbody\">\
+         <div class=\"pscore\">Share-exposure score: {score}/100 &middot; Grade {g}</div>\
+         {trend}<div class=\"phead\">{head}</div></div></section>\
+         <h2>What drives the score</h2>{drivers}\
+         <h2>Scan at a glance</h2>{cards}\
+         {remediation}\
+         <footer>Generated by overShared. Scope: SMB share exposure only. \
+         Counts and guidance only; no secret values.</footer>\
+         </div></body></html>",
+        css = EXEC_CSS,
+        g = g,
+        score = ps.score,
+        trend = trend_section,
+        head = esc(&headline(ps, ins)),
+        drivers = drivers_section,
+        cards = cards,
+        remediation = remediation_section,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +532,70 @@ mod tests {
         ins.summary.secrets_plaintext = 2;
         let ps = score(&ins);
         assert!(headline(&ps, &ins).contains("2 plaintext credential"));
+    }
+
+    #[test]
+    fn exec_summary_html_contains_score_grade_drivers_remediation_trend() {
+        let mut ins = insights_with(&[("Credential exposure", 1), ("Excessive read", 3)]);
+        ins.summary = Summary {
+            secrets_plaintext: 1,
+            ..Default::default()
+        };
+        let ps = score(&ins);
+        let html = exec_summary_html(&ps, &ins, Some(7));
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("charset=\"utf-8\""));
+        // Credential (45) + Excessive read x3 (6 + 1*2 = 8) = 53; grade D (45..=69).
+        assert!(html.contains("Share-exposure score: 53/100"));
+        assert!(html.contains("grade-D"));
+        assert!(html.contains("Grade D"));
+        assert!(html.contains("Credential exposure"));
+        assert!(html.contains("Rotate")); // remediation action for credential exposure
+        assert!(html.contains("vs last scan (worse)"));
+        assert!(html.contains("trend-up"));
+        assert!(html.contains("compromised")); // headline (plaintext cred)
+        assert!(html.contains("@media print"));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn exec_summary_html_omits_trend_without_baseline() {
+        let ins = insights_with(&[("Excessive read", 2)]);
+        let ps = score(&ins);
+
+        let none = exec_summary_html(&ps, &ins, None);
+        assert!(!none.contains("vs last scan"));
+        // Assert on the element, not the class name: the CSS always defines `.trend-up` etc.
+        assert!(!none.contains("class=\"trend"));
+
+        let down = exec_summary_html(&ps, &ins, Some(-3));
+        assert!(down.contains("trend-down"));
+        assert!(down.contains("improved"));
+
+        let flat = exec_summary_html(&ps, &ins, Some(0));
+        assert!(flat.contains("trend-flat"));
+    }
+
+    #[test]
+    fn exec_summary_html_escapes_dynamic_text() {
+        // An unknown category feeds the remediation list (generic action), where its name is echoed.
+        let ins = insights_with(&[("<b>x&y", 2)]);
+        let ps = score(&ins);
+        let html = exec_summary_html(&ps, &ins, None);
+        assert!(html.contains("&lt;b&gt;x&amp;y"));
+        assert!(!html.contains("<b>x"));
+    }
+
+    #[test]
+    fn exec_summary_html_clean_scan() {
+        let ins = Insights::default();
+        let ps = score(&ins);
+        let html = exec_summary_html(&ps, &ins, None);
+        assert!(html.contains("grade-A"));
+        assert!(html.contains("No excessive-exposure findings."));
+        assert!(html.contains("No excessive share exposure was detected in this scan."));
+        assert!(!html.contains("Prioritized remediation"));
     }
 }
