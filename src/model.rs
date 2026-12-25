@@ -147,6 +147,20 @@ pub struct SecretFinding {
     pub decrypted: bool,
 }
 
+/// A content-rule hit (roadmap M-v2.2): a user-tunable hunting rule that fired on a crawled file,
+/// running beside the typed secret parsers. Carries where it fired and why, not the file content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContentMatch {
+    pub computer: String,
+    pub share_name: String,
+    pub relative_path: String,
+    pub unc_path: String,
+    pub rule_id: String,
+    /// Rule severity: `high` / `medium` / `low` / `info`.
+    pub severity: String,
+    pub reason: String,
+}
+
 /// Aggregate results of a full scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanResults {
@@ -156,6 +170,9 @@ pub struct ScanResults {
     pub files: Vec<FileEntry>,
     pub findings: Vec<Finding>,
     pub secrets: Vec<SecretFinding>,
+    /// Content-rule hits (M-v2.2). Serde-default so older `results.json` baselines still load.
+    #[serde(default)]
+    pub content_matches: Vec<ContentMatch>,
     pub started: String,
     pub finished: String,
 }

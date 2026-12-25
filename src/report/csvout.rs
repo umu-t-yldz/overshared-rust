@@ -7,7 +7,7 @@
 //! construction and are written as-is.
 
 use crate::insights::Insights;
-use crate::model::{Computer, FileEntry, Finding, SecretFinding, Share};
+use crate::model::{Computer, ContentMatch, FileEntry, Finding, SecretFinding, Share};
 use crate::util::csv_sanitize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -241,6 +241,33 @@ pub fn write_insights_summary(path: &Path, ins: &Insights) -> anyhow::Result<()>
     let mut w = csv::Writer::from_path(path)?;
     for (metric, value) in rows {
         w.serialize(SummaryRow { metric, value })?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ContentMatchRow<'a> {
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    relative_path: Cow<'a, str>,
+    rule_id: Cow<'a, str>,
+    severity: &'a str,
+    reason: Cow<'a, str>,
+}
+
+/// Content-rule hits (M-v2.2).
+pub fn write_content_matches(path: &Path, matches: &[ContentMatch]) -> anyhow::Result<()> {
+    let mut w = csv::Writer::from_path(path)?;
+    for m in matches {
+        w.serialize(ContentMatchRow {
+            computer: csv_sanitize(&m.computer),
+            share_name: csv_sanitize(&m.share_name),
+            relative_path: csv_sanitize(&m.relative_path),
+            rule_id: csv_sanitize(&m.rule_id),
+            severity: &m.severity,
+            reason: csv_sanitize(&m.reason),
+        })?;
     }
     w.flush()?;
     Ok(())

@@ -76,6 +76,7 @@ fn sample_results() -> ScanResults {
         files: vec![file],
         findings: vec![finding],
         secrets: vec![secret],
+        content_matches: Vec::new(),
         started: "2026-12-03 10:00:00".into(),
         finished: "2026-12-03 10:00:05".into(),
     }

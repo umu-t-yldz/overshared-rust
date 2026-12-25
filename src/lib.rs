@@ -10,6 +10,7 @@
 
 pub mod analysis;
 pub mod cli;
+pub mod content_rules;
 pub mod crawl;
 pub mod diff;
 pub mod discovery;

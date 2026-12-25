@@ -453,6 +453,7 @@ mod tests {
             files: Vec::new(),
             findings: Vec::new(),
             secrets: Vec::new(),
+            content_matches: Vec::new(),
             started: "2026-12-25 10:00:00".to_string(),
             finished: "2026-12-25 10:05:00".to_string(),
         }

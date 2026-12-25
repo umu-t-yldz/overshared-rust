@@ -13,6 +13,7 @@
 pub mod crypto;
 pub mod dpapi;
 pub mod parsers;
+pub mod rules;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;

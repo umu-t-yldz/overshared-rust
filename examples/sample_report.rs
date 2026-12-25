@@ -183,6 +183,7 @@ fn main() {
         files,
         findings,
         secrets,
+        content_matches: Vec::new(),
         started: "2026-12-07 09:00:00".into(),
         finished: "2026-12-07 09:00:12".into(),
     };
