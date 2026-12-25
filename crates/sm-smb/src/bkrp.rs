@@ -27,6 +27,15 @@ const RETRIEVE_BACKUP_KEY_GUID: [u8; 16] = [
     0x8a, 0xf4, 0x8f, 0x01, 0xba, 0xea, 0xc6, 0x40, 0x8f, 0x6d, 0x72, 0x37, 0x02, 0x40, 0xe9, 0x67,
 ];
 
+/// Action GUID `BACKUPKEY_RESTORE_GUID` = {47270C64-2FC7-499B-AC5B-0E37CDCE899A}, wire-encoded
+/// (Data1/2/3 little-endian). The ClientWrap server-side unwrap: the client sends a user's
+/// domain-key-protected secret (the domain-backup portion of a DPAPI master-key file) as the input
+/// blob, and the DC returns the cleartext — the online counterpart to holding the private backup
+/// key, for domain-wide DPAPI recovery.
+const RESTORE_BACKUP_KEY_GUID: [u8; 16] = [
+    0x64, 0x0c, 0x27, 0x47, 0xc7, 0x2f, 0x9b, 0x49, 0xac, 0x5b, 0x0e, 0x37, 0xcd, 0xce, 0x89, 0x9a,
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum BkrpError {
     #[error(transparent)]
@@ -50,6 +59,25 @@ fn build_retrieve_stub(action: &[u8; 16]) -> Vec<u8> {
     s.extend_from_slice(action); // pGuidActionAgent [ref]: the 16-byte action GUID inline
     push_u32(&mut s, 0); // pDataIn: [unique] ptr = NULL (structurally valid; non-null faults)
     push_u32(&mut s, 0); // cbDataIn = 0
+    push_u32(&mut s, 0); // dwParam = 0
+    s
+}
+
+/// Build the `BackuprKey` IN stub for a RESTORE-style action carrying an input blob. Per MS-BKRP /
+/// impacket the request is a flat NDR struct `{ GUID pguidActionAgent; BYTE_ARRAY pDataIn; DWORD
+/// cbDataIn; DWORD dwParam }` — `pDataIn` is an INLINE conformant array (NOT a pointer, so no
+/// referent id): at its field position emit the conformance `max_count` then the bytes (4-byte
+/// padded), followed by the `cbDataIn`/`dwParam` scalars. (No conformance hoisting — the action
+/// GUID sits at offset 0, confirmed by the working RETRIEVE path.)
+fn build_restore_stub(action: &[u8; 16], data_in: &[u8]) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(action); // pguidActionAgent: 16-byte action GUID inline
+    push_u32(&mut s, data_in.len() as u32); // pDataIn conformant array: max_count
+    s.extend_from_slice(data_in); // pDataIn bytes
+    while !s.len().is_multiple_of(4) {
+        s.push(0);
+    }
+    push_u32(&mut s, data_in.len() as u32); // cbDataIn
     push_u32(&mut s, 0); // dwParam = 0
     s
 }
@@ -129,6 +157,44 @@ pub async fn retrieve_backup_pubkey(
     Ok(blob)
 }
 
+/// Call `BackuprKey(BACKUPKEY_RESTORE_GUID, data_in)` over a freshly opened sealed
+/// `\protected_storage` pipe: hand the DC a user's domain-key-protected secret (`data_in` — the
+/// domain-backup portion of a DPAPI master-key file) and get the cleartext back. This is the
+/// server-side ("online") path to domain-wide DPAPI recovery — no private backup key or user
+/// password needed, just Domain-Admin-equivalent access to the sealed RPC interface.
+///
+/// This exposes the RESTORE operation; harvesting a user's master-key file, extracting its
+/// domain-key blob, feeding it here, and using the returned master key to decrypt that user's DPAPI
+/// blobs is wired by the DPAPI resolver (see `sm-secrets::dpapi`) and is the deferred end-to-end
+/// step (needs a harvested master key to live-verify).
+pub async fn restore_secret(
+    conn: &mut Connection,
+    ipc_tree_id: u32,
+    tgt: &Tgt,
+    service_ticket: &ServiceTicket,
+    data_in: &[u8],
+) -> Result<Vec<u8>, BkrpError> {
+    let mut rpc = SealedRpc::open(
+        conn,
+        ipc_tree_id,
+        "protected_storage",
+        &BKRP_UUID,
+        BKRP_VER,
+        tgt,
+        service_ticket,
+    )
+    .await?;
+    let resp = rpc
+        .call(
+            conn,
+            OPNUM_BACKUPR_KEY,
+            &build_restore_stub(&RESTORE_BACKUP_KEY_GUID, data_in),
+        )
+        .await;
+    rpc.close(conn).await;
+    parse_blob_response(&resp?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +206,19 @@ mod tests {
         assert_eq!(s.len(), 28);
         assert_eq!(&s[0..16], &RETRIEVE_BACKUP_KEY_GUID); // action GUID inline ([ref], no referent)
         assert_eq!(&s[16..28], &[0u8; 12]); // pDataIn=NULL, cbDataIn=0, dwParam=0
+    }
+
+    #[test]
+    fn restore_stub_shape() {
+        let blob = [0xABu8; 6]; // not 4-aligned → exercises padding
+        let s = build_restore_stub(&RESTORE_BACKUP_KEY_GUID, &blob);
+        // GUID(16) | max_count(4) | data(6) | pad(2) | cbDataIn(4) | dwParam(4) = 36. No referent.
+        assert_eq!(&s[0..16], &RESTORE_BACKUP_KEY_GUID); // action GUID inline at offset 0
+        assert_eq!(u32::from_le_bytes([s[16], s[17], s[18], s[19]]), 6); // pDataIn max_count
+        assert_eq!(&s[20..26], &blob); // pDataIn bytes
+        assert_eq!(u32::from_le_bytes([s[28], s[29], s[30], s[31]]), 6); // cbDataIn
+        assert_eq!(u32::from_le_bytes([s[32], s[33], s[34], s[35]]), 0); // dwParam
+        assert_eq!(s.len(), 36);
     }
 
     #[test]
