@@ -9,6 +9,7 @@ use std::time::Duration;
 use overshared::analysis::{self, AnalysisConfig};
 use overshared::cli::Cli;
 use overshared::crawl;
+use overshared::diff;
 use overshared::discovery;
 use overshared::dpapi_resolve;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
@@ -133,6 +134,22 @@ fn main() -> anyhow::Result<()> {
         started,
         finished: now(),
     };
+
+    // Load the diff baseline BEFORE writing output: `--diff` may point at the same directory as
+    // `--output`, and `write_all` would otherwise overwrite the baseline results.json with this
+    // scan, turning the diff into current-vs-current. A missing/unreadable baseline is downgraded
+    // to a skipped-diff warning here (never fatal).
+    let diff_baseline = cli
+        .diff
+        .as_deref()
+        .and_then(|p| match diff::load_baseline(p) {
+            Ok(base) => Some(base),
+            Err(e) => {
+                warn!("scan diff skipped: {e:#}");
+                None
+            }
+        });
+
     report::write_all(&cli.output, &results).context("writing report")?;
 
     // Optional legacy-compatible export.
@@ -143,6 +160,14 @@ fn main() -> anyhow::Result<()> {
             info!("wrote legacy PHS-compatible CSVs");
         }
         Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
+    }
+
+    // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
+    // above (a missing one is reported there); an error here is a genuine write failure, not a skip.
+    if let Some(base) = &diff_baseline {
+        if let Err(e) = run_scan_diff(base, &cli.output, &results) {
+            warn!("writing scan diff failed: {e:#}");
+        }
     }
 
     print_risk_summary(&results);
@@ -195,6 +220,45 @@ fn print_risk_summary(r: &ScanResults) {
     if let Some((ident, n)) = top {
         println!("Most-exposed trustee: '{ident}' ({n} share finding(s))");
     }
+}
+
+/// Compute and persist a share-exposure drift diff of the current scan against a pre-loaded
+/// baseline (read before `write_all`, so pointing `--diff` at the `--output` dir is safe). Writes
+/// `scan-diff.json` + `scan-diff.csv` into `output` and prints a one-line summary.
+fn run_scan_diff(
+    base: &ScanResults,
+    output: &std::path::Path,
+    results: &ScanResults,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let d = diff::diff(base, results);
+
+    let json_path = output.join("scan-diff.json");
+    let jf = std::fs::File::create(&json_path)
+        .with_context(|| format!("creating {}", json_path.display()))?;
+    let mut w = std::io::BufWriter::new(jf);
+    serde_json::to_writer_pretty(&mut w, &d)
+        .with_context(|| format!("writing {}", json_path.display()))?;
+    // Flush explicitly so a late I/O error (e.g. disk full) is surfaced, not swallowed on drop.
+    w.flush()
+        .with_context(|| format!("flushing {}", json_path.display()))?;
+
+    let csv_path = output.join("scan-diff.csv");
+    if let Err(e) = std::fs::write(&csv_path, d.to_csv()) {
+        // Keep the two artifacts consistent: if the CSV write fails after the JSON succeeded,
+        // remove the now-orphaned JSON so a consumer never reads a stale/half-written diff set.
+        let _ = std::fs::remove_file(&json_path);
+        return Err(anyhow::Error::new(e).context(format!("writing {}", csv_path.display())));
+    }
+
+    println!("{}", d.summary_line());
+    if d.is_unchanged() {
+        println!("No share-exposure drift since {}.", base.finished);
+    } else {
+        info!("wrote scan diff to {}", json_path.display());
+    }
+    Ok(())
 }
 
 /// Build the interesting-file matcher, folding in any operator-supplied `--interesting-ext` /

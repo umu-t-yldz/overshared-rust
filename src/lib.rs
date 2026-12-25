@@ -11,6 +11,7 @@
 pub mod analysis;
 pub mod cli;
 pub mod crawl;
+pub mod diff;
 pub mod discovery;
 pub mod dpapi_resolve;
 pub mod fingerprint;

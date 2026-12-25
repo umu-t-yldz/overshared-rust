@@ -194,4 +194,11 @@ pub struct Cli {
     /// master-key file was crawled (needs `--crawl-admin` or a crawled user profile).
     #[arg(long, value_name = "SID")]
     pub dpapi_sid: Option<String>,
+
+    /// Diff this scan against a previous run to surface share-exposure drift: new/removed shares,
+    /// ACE changes, and newly-exposed or remediated findings/secrets. Give a prior run's
+    /// `results.json` or its output directory. Writes `scan-diff.json` + `scan-diff.csv` into the
+    /// output directory and prints a one-line summary. A missing baseline is skipped (not an error).
+    #[arg(long, value_name = "PATH")]
+    pub diff: Option<PathBuf>,
 }

@@ -1,47 +1,55 @@
 //! CSV output. Rows are flattened so each file is a simple table.
+//!
+//! Every field that originates from scanned data (share names, identities, file paths, recovered
+//! secret text, …) is passed through [`crate::util::csv_sanitize`] so a value beginning with a
+//! spreadsheet formula trigger (`= + - @`) cannot execute when an operator opens the CSV in Excel
+//! or Sheets. Tool-generated columns (booleans, counts, our own enum labels) are safe by
+//! construction and are written as-is.
 
 use crate::insights::Insights;
 use crate::model::{Computer, FileEntry, Finding, SecretFinding, Share};
+use crate::util::csv_sanitize;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::path::Path;
 
 #[derive(Serialize)]
 struct ComputerRow<'a> {
-    name: &'a str,
-    dns_hostname: &'a str,
-    operating_system: &'a str,
+    name: Cow<'a, str>,
+    dns_hostname: Cow<'a, str>,
+    operating_system: Cow<'a, str>,
     reachable_445: bool,
 }
 
 #[derive(Serialize)]
 struct AclRow<'a> {
-    computer: &'a str,
-    share_name: &'a str,
-    share_path: &'a str,
-    share_remark: &'a str,
-    identity: &'a str,
-    permissions: &'a str,
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    share_path: Cow<'a, str>,
+    share_remark: Cow<'a, str>,
+    identity: Cow<'a, str>,
+    permissions: Cow<'a, str>,
     access_type: String,
 }
 
 #[derive(Serialize)]
 struct FindingRow<'a> {
-    computer: &'a str,
-    share_name: &'a str,
-    share_path: &'a str,
-    identity: &'a str,
-    permissions: &'a str,
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    share_path: Cow<'a, str>,
+    identity: Cow<'a, str>,
+    permissions: Cow<'a, str>,
     risk: String,
-    reason: &'a str,
+    reason: Cow<'a, str>,
 }
 
 pub fn write_computers(path: &Path, computers: &[Computer]) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_path(path)?;
     for c in computers {
         w.serialize(ComputerRow {
-            name: &c.name,
-            dns_hostname: c.dns_hostname.as_deref().unwrap_or(""),
-            operating_system: c.operating_system.as_deref().unwrap_or(""),
+            name: csv_sanitize(&c.name),
+            dns_hostname: csv_sanitize(c.dns_hostname.as_deref().unwrap_or("")),
+            operating_system: csv_sanitize(c.operating_system.as_deref().unwrap_or("")),
             reachable_445: c.reachable_445,
         })?;
     }
@@ -55,24 +63,24 @@ pub fn write_acls(path: &Path, shares: &[Share]) -> anyhow::Result<()> {
         if share.acls.is_empty() {
             // Still record the share's existence with an empty ACL row.
             w.serialize(AclRow {
-                computer: &share.computer,
-                share_name: &share.name,
-                share_path: share.path.as_deref().unwrap_or(""),
-                share_remark: share.remark.as_deref().unwrap_or(""),
-                identity: "",
-                permissions: "",
+                computer: csv_sanitize(&share.computer),
+                share_name: csv_sanitize(&share.name),
+                share_path: csv_sanitize(share.path.as_deref().unwrap_or("")),
+                share_remark: csv_sanitize(share.remark.as_deref().unwrap_or("")),
+                identity: Cow::Borrowed(""),
+                permissions: Cow::Borrowed(""),
                 access_type: String::new(),
             })?;
             continue;
         }
         for acl in &share.acls {
             w.serialize(AclRow {
-                computer: &acl.computer,
-                share_name: &acl.share_name,
-                share_path: acl.share_path.as_deref().unwrap_or(""),
-                share_remark: acl.share_remark.as_deref().unwrap_or(""),
-                identity: &acl.identity,
-                permissions: &acl.permissions,
+                computer: csv_sanitize(&acl.computer),
+                share_name: csv_sanitize(&acl.share_name),
+                share_path: csv_sanitize(acl.share_path.as_deref().unwrap_or("")),
+                share_remark: csv_sanitize(acl.share_remark.as_deref().unwrap_or("")),
+                identity: csv_sanitize(&acl.identity),
+                permissions: csv_sanitize(&acl.permissions),
                 access_type: acl.access_type.to_string(),
             })?;
         }
@@ -83,30 +91,30 @@ pub fn write_acls(path: &Path, shares: &[Share]) -> anyhow::Result<()> {
 
 #[derive(Serialize)]
 struct FileRow<'a> {
-    computer: &'a str,
-    share_name: &'a str,
-    relative_path: &'a str,
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    relative_path: Cow<'a, str>,
     is_dir: bool,
     size: u64,
     created: &'a str,
     modified: &'a str,
     accessed: &'a str,
     interesting: bool,
-    interest_reason: &'a str,
+    interest_reason: Cow<'a, str>,
 }
 
 fn file_row(f: &FileEntry) -> FileRow<'_> {
     FileRow {
-        computer: &f.computer,
-        share_name: &f.share_name,
-        relative_path: &f.relative_path,
+        computer: csv_sanitize(&f.computer),
+        share_name: csv_sanitize(&f.share_name),
+        relative_path: csv_sanitize(&f.relative_path),
         is_dir: f.is_dir,
         size: f.size,
         created: f.created.as_deref().unwrap_or(""),
         modified: f.modified.as_deref().unwrap_or(""),
         accessed: f.accessed.as_deref().unwrap_or(""),
         interesting: f.interesting,
-        interest_reason: f.interest_reason.as_deref().unwrap_or(""),
+        interest_reason: csv_sanitize(f.interest_reason.as_deref().unwrap_or("")),
     }
 }
 
@@ -132,13 +140,18 @@ pub fn write_interesting(path: &Path, files: &[FileEntry]) -> anyhow::Result<()>
 
 #[derive(Serialize)]
 struct SecretRow<'a> {
-    computer: &'a str,
-    share_name: &'a str,
-    relative_path: &'a str,
-    kind: &'a str,
-    username: &'a str,
-    secret: &'a str,
-    note: &'a str,
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    relative_path: Cow<'a, str>,
+    kind: Cow<'a, str>,
+    username: Cow<'a, str>,
+    // The secret value is a recovered credential that an operator copies verbatim to authenticate,
+    // so it must be preserved byte-for-byte — it is NOT formula-sanitized (prefixing a `'` would
+    // corrupt a password beginning with `=`/`-`/`+`/`@`). The csv crate still RFC-quotes it, and
+    // results.json carries the authoritative value. This one cell trades Excel formula-injection
+    // hardening for credential fidelity, which is the whole point of the column.
+    secret: Cow<'a, str>,
+    note: Cow<'a, str>,
     decrypted: bool,
 }
 
@@ -147,13 +160,14 @@ pub fn write_secrets(path: &Path, secrets: &[SecretFinding]) -> anyhow::Result<(
     let mut w = csv::Writer::from_path(path)?;
     for s in secrets {
         w.serialize(SecretRow {
-            computer: &s.computer,
-            share_name: &s.share_name,
-            relative_path: &s.relative_path,
-            kind: &s.kind,
-            username: s.username.as_deref().unwrap_or(""),
-            secret: s.secret.as_deref().unwrap_or(""),
-            note: s.note.as_deref().unwrap_or(""),
+            computer: csv_sanitize(&s.computer),
+            share_name: csv_sanitize(&s.share_name),
+            relative_path: csv_sanitize(&s.relative_path),
+            kind: csv_sanitize(&s.kind),
+            username: csv_sanitize(s.username.as_deref().unwrap_or("")),
+            // NOT sanitized — see SecretRow::secret: the credential must stay byte-exact.
+            secret: Cow::Borrowed(s.secret.as_deref().unwrap_or("")),
+            note: csv_sanitize(s.note.as_deref().unwrap_or("")),
             decrypted: s.decrypted,
         })?;
     }
@@ -164,7 +178,7 @@ pub fn write_secrets(path: &Path, secrets: &[SecretFinding]) -> anyhow::Result<(
 #[derive(Serialize)]
 struct RollupRow<'a> {
     category: &'a str,
-    label: &'a str,
+    label: Cow<'a, str>,
     count: usize,
 }
 
@@ -190,7 +204,7 @@ pub fn write_insights_rollups(path: &Path, ins: &Insights) -> anyhow::Result<()>
         for (label, count) in tally {
             w.serialize(RollupRow {
                 category,
-                label,
+                label: csv_sanitize(label),
                 count: *count,
             })?;
         }
@@ -236,13 +250,13 @@ pub fn write_findings(path: &Path, findings: &[Finding]) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_path(path)?;
     for f in findings {
         w.serialize(FindingRow {
-            computer: &f.computer,
-            share_name: &f.share_name,
-            share_path: f.share_path.as_deref().unwrap_or(""),
-            identity: &f.identity,
-            permissions: &f.permissions,
+            computer: csv_sanitize(&f.computer),
+            share_name: csv_sanitize(&f.share_name),
+            share_path: csv_sanitize(f.share_path.as_deref().unwrap_or("")),
+            identity: csv_sanitize(&f.identity),
+            permissions: csv_sanitize(&f.permissions),
             risk: f.risk.to_string(),
-            reason: &f.reason,
+            reason: csv_sanitize(&f.reason),
         })?;
     }
     w.flush()?;
