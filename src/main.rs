@@ -152,7 +152,11 @@ fn main() -> anyhow::Result<()> {
             }
         });
 
-    report::write_all(&cli.output, &results).context("writing report")?;
+    // Compute insights once and share it across the report, the CSV rollups, the posture score,
+    // and the exec summary (the O(n) insight/fingerprint pass must not run more than once).
+    let insights = insights::compute(&results);
+
+    report::write_all(&cli.output, &results, &insights).context("writing report")?;
 
     // Optional legacy-compatible export.
     match cli.compat.as_deref() {
@@ -166,7 +170,6 @@ fn main() -> anyhow::Result<()> {
 
     // Share-exposure posture score + executive summary (roadmap D1). The score trend is the delta
     // against the diff baseline when one was supplied.
-    let insights = insights::compute(&results);
     let posture = posture::score(&insights);
     let trend = diff_baseline.as_ref().map(|base| {
         let base_score = posture::score(&insights::compute(base)).score;

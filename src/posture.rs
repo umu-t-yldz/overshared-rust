@@ -134,7 +134,9 @@ pub fn headline(ps: &PostureScore, ins: &Insights) -> String {
 fn trend_clause(trend: Option<i16>) -> String {
     match trend {
         Some(d) if d > 0 => format!("▲ +{d} vs last scan (worse)"),
-        Some(d) if d < 0 => format!("▼ {d} vs last scan (improved)"),
+        // Print the magnitude: the ▼ and "(improved)" already convey the direction, so `-7` would
+        // read as a redundant double-negative.
+        Some(d) if d < 0 => format!("▼ {} vs last scan (improved)", d.abs()),
         Some(_) => "→ unchanged vs last scan".to_string(),
         None => String::new(),
     }
@@ -310,8 +312,10 @@ mod tests {
 
     #[test]
     fn trend_clause_directions() {
-        assert!(trend_clause(Some(7)).contains("worse"));
-        assert!(trend_clause(Some(-7)).contains("improved"));
+        assert_eq!(trend_clause(Some(7)), "▲ +7 vs last scan (worse)");
+        // Improved case shows the magnitude, not a double-negative "-7".
+        assert_eq!(trend_clause(Some(-7)), "▼ 7 vs last scan (improved)");
+        assert!(!trend_clause(Some(-7)).contains("-7"));
         assert!(trend_clause(Some(0)).contains("unchanged"));
         assert_eq!(trend_clause(None), "");
     }

@@ -184,8 +184,7 @@ fn render_posture(ps: &crate::posture::PostureScore, ins: &Insights) -> String {
     )
 }
 
-pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
-    let ins = crate::insights::compute(r);
+pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Result<()> {
     let s = &ins.summary;
 
     // --- Findings table (most severe first: High > Write > Read) ---
@@ -292,10 +291,10 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
     let file_rows = body_or_empty(file_rows, 5);
     let secret_rows = body_or_empty(secret_rows, 7);
     let computer_rows = body_or_empty(computer_rows, 4);
-    let posture_block = render_posture(&crate::posture::score(&ins), &ins);
-    let insights_block = render_insights(&ins);
+    let posture_block = render_posture(&crate::posture::score(ins), ins);
+    let insights_block = render_insights(ins);
     let exposure_block = render_exposure(&r.findings);
-    let remediation_block = render_remediation(&ins);
+    let remediation_block = render_remediation(ins);
     let graph_block = super::graph::render_sharegraph(&r.findings);
     let domain = esc(r.domain.as_deref().unwrap_or("(host list)"));
 

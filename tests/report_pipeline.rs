@@ -93,7 +93,8 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
 fn write_all_emits_every_modern_output() {
     let dir = unique_dir("modern");
     let r = sample_results();
-    report::write_all(&dir, &r).expect("write_all");
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights).expect("write_all");
 
     for f in [
         "computers.csv",
@@ -157,7 +158,8 @@ fn csv_preserves_secret_value_but_sanitizes_identity() {
     r.secrets[0].secret = Some("=mc2-Secret!".into());
     // An ACE trustee that begins with '=' — must be defused.
     r.shares[0].acls[0].identity = "=cmd|'/c calc'!A1".into();
-    report::write_all(&dir, &r).expect("write_all");
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights).expect("write_all");
 
     let secrets = std::fs::read_to_string(dir.join("secrets.csv")).unwrap();
     assert!(
