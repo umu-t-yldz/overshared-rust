@@ -261,7 +261,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Share-exposure posture score + executive summary (roadmap D1). The score trend is the delta
-    // against the diff baseline when one was supplied.
+    // against the diff baseline when one was supplied. Both the Markdown and the standalone,
+    // print/email-friendly HTML twin are always written (either failing is non-fatal).
     let posture = posture::score(&insights);
     let trend = diff_baseline.as_ref().map(|base| {
         let base_score = posture::score(&insights::compute(base)).score;
@@ -271,6 +272,11 @@ fn main() -> anyhow::Result<()> {
     let exec_path = cli.output.join("exec-summary.md");
     if let Err(e) = std::fs::write(&exec_path, &exec_md) {
         warn!("writing {}: {e}", exec_path.display());
+    }
+    let exec_html = posture::exec_summary_html(&posture, &insights, trend);
+    let exec_html_path = cli.output.join("exec-summary.html");
+    if let Err(e) = std::fs::write(&exec_html_path, &exec_html) {
+        warn!("writing {}: {e}", exec_html_path.display());
     }
 
     // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
