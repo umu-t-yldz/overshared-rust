@@ -3,6 +3,7 @@
 use anyhow::Context;
 use clap::Parser;
 use log::{info, warn};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -515,6 +516,55 @@ fn load_password(cli: &Cli) -> anyhow::Result<Option<String>> {
     }
 }
 
+/// Read the first line of a per-domain password file (mirrors the `--password-file` read in
+/// [`load_password`]). The resolved password lives only in the returned local and in the per-shard
+/// [`SmbCredentials`]; it is never stored in a [`discovery::DomainSpec`]/[`DomainCred`] nor logged.
+/// Read lazily inside the shard so a bad path fails only that one domain.
+fn first_line(path: &Path) -> anyhow::Result<String> {
+    Ok(std::fs::read_to_string(path)
+        .with_context(|| format!("reading password file {}", path.display()))?
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Resolve the effective username for one domain shard: the per-domain `--domains-file` username
+/// when present, otherwise the global `--username`. Pure (no I/O, no secrets) so the four
+/// present/absent combinations can be unit-tested. Passwords are resolved separately.
+fn resolve_shard_user<'a>(
+    spec_user: Option<&'a str>,
+    global_user: Option<&'a str>,
+) -> Option<&'a str> {
+    spec_user.or(global_user)
+}
+
+/// Whether the run-wide (global) `--password`/`--password-file` must actually be read up front.
+///
+/// * A non-`--domains-file` run (single `--dc`/`--target`/host-list) always uses the global
+///   credential, so `specs = None` → `true`.
+/// * A `--domains-file` run needs it only when at least one spec lacks its own `password_file` and
+///   so falls back to the global password; when EVERY spec overrides the password, the global one is
+///   never used and must NOT be read (a missing/typo'd global `--password-file` must not abort an
+///   all-override multi-domain run).
+///
+/// Pure (no I/O, no secrets) so the override/fallback combinations can be unit-tested.
+fn needs_global_password(specs: Option<&[discovery::DomainSpec]>) -> bool {
+    match specs {
+        None => true,
+        Some(specs) => specs.iter().any(|s| s.password_file.is_none()),
+    }
+}
+
+/// Per-domain SMB/LDAP credential override from a `--domains-file` line. Holds only the username and
+/// the PATH to a password file — never a resolved password — so it carries no secret even though it
+/// is built from (and mirrors) [`discovery::DomainSpec`]. The password file is read lazily inside
+/// the shard (see [`first_line`]) so a bad path fails only that one domain.
+struct DomainCred {
+    username: Option<String>,
+    password_file: Option<PathBuf>,
+}
+
 /// Acquire a Kerberos TGT for `--kerberos` from `--username`/`--password` against the realm
 /// (`--domain`) via the KDC (`--dc`, else `--target`). Returns a reusable [`KerberosAuth`] that
 /// mints a `cifs/<host>` ticket per target. The username is reduced to its bare account
@@ -917,6 +967,7 @@ fn gather_smb_one_domain(
     rt: &tokio::runtime::Runtime,
     source: ShardSource<'_>,
     domain_tag: Option<&str>,
+    shard_cred: Option<&DomainCred>,
     shared: &SmbShared,
 ) -> anyhow::Result<(
     Vec<Computer>,
@@ -930,6 +981,53 @@ fn gather_smb_one_domain(
     // can cross into the `'static` tasks; the keyed checkpoint calls take `.as_deref()` of it.
     let concurrency = cli.threads.max(1);
     let domain_tag_owned: Option<String> = domain_tag.map(str::to_string);
+
+    // 0. Resolve this shard's SMB/LDAP identity. With NO per-domain override (`shard_cred` None —
+    // single-domain, host-list, or a plain `--domains-file` line) every binding below falls back to
+    // the run-wide shared objects, so that path is byte-for-byte unchanged. With an override, build
+    // a per-shard credential + enumerator + crawl identity from the domain's own username / password
+    // file: `eff_user` prefers the per-domain username over the global `--username`; the password is
+    // read HERE (inside the shard) from the domain's password file, or the global credential when it
+    // supplied only a username — so a bad password-file path fails only this one domain. The
+    // resolved password lives only in the local `SmbCredentials` (and the objects built from it) and
+    // is never stored in `DomainSpec`/`DomainCred` nor logged.
+    let shard_override = match shard_cred {
+        None => None,
+        Some(dc) => {
+            let eff_user = resolve_shard_user(dc.username.as_deref(), cli.username.as_deref())
+                .map(str::to_string);
+            let eff_pass = match &dc.password_file {
+                Some(p) => Some(first_line(p)?),
+                None => load_password(cli)?,
+            };
+            let creds = SmbCredentials {
+                domain: None,
+                username: eff_user.clone(),
+                password: eff_pass.clone(),
+                nt_hash: cli.nt_hash.clone(),
+                force_pure: cli.pure,
+            };
+            let enumerator: Arc<dyn smb::ShareEnumerator> =
+                Arc::from(smb::make_enumerator(creds.clone()).context("selecting SMB backend")?);
+            let pure_crawl_cred =
+                smb::pure_crawl_credential(&creds).context("selecting crawl identity")?;
+            Some((eff_user, eff_pass, enumerator, pure_crawl_cred))
+        }
+    };
+    // Effective discovery credentials, enumerator, and pure-crawl credential: the per-shard override
+    // when present, else the run-wide shared bindings (the legacy direct reads).
+    let (disc_user, disc_pass): (Option<&str>, Option<&str>) = match &shard_override {
+        Some((u, p, _, _)) => (u.as_deref(), p.as_deref()),
+        None => (cli.username.as_deref(), cli.password.as_deref()),
+    };
+    let enumerator_arc: &Arc<dyn smb::ShareEnumerator> = match &shard_override {
+        Some((_, _, e, _)) => e,
+        None => &shared.enumerator,
+    };
+    let pure_crawl_cred_ref: &Option<sm_auth::Credential> = match &shard_override {
+        Some((_, _, _, c)) => c,
+        None => &shared.pure_crawl_cred,
+    };
 
     // 1. Build this shard's target computer list.
     let mut computers: Vec<Computer> = match source {
@@ -945,8 +1043,8 @@ fn gather_smb_one_domain(
             dc,
             domain,
             base_dn,
-            cli.username.as_deref(),
-            cli.password.as_deref(),
+            disc_user,
+            disc_pass,
             discovery_transport(cli),
         )
         .with_context(|| match domain_tag {
@@ -998,7 +1096,7 @@ fn gather_smb_one_domain(
         rt.block_on(pipeline::run_bounded(host_names, concurrency, |name| {
             let checkpoint = Arc::clone(&shared.checkpoint);
             let limiter = Arc::clone(&shared.limiter);
-            let enumerator = Arc::clone(&shared.enumerator);
+            let enumerator = Arc::clone(enumerator_arc);
             let domain_tag = domain_tag_owned.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -1043,7 +1141,7 @@ fn gather_smb_one_domain(
         let matcher = build_matcher(cli);
 
         let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = if shared.kerb.is_some()
-            || shared.pure_crawl_cred.is_some()
+            || pure_crawl_cred_ref.is_some()
         {
             // Pure-Rust session (Kerberos ticket, or NTLM credential / pass-the-hash): walk and
             // read each host's shares over the authenticated SMB session (as the remote identity),
@@ -1077,7 +1175,7 @@ fn gather_smb_one_domain(
                     let ccfg = ccfg.clone();
                     let matcher = matcher.clone();
                     let kerb = shared.kerb.clone();
-                    let pure_crawl_cred = shared.pure_crawl_cred.clone();
+                    let pure_crawl_cred = pure_crawl_cred_ref.clone();
                     let domain_tag = domain_tag_owned.clone();
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -1173,8 +1271,29 @@ fn gather_smb(
     Vec<FileEntry>,
     Vec<SecretFinding>,
 )> {
+    // Parse the `--domains-file` specs ONCE, up front, so we can decide whether the global password
+    // is even needed before building the shared enumerator, and reuse them in the per-domain loop
+    // below (`None` for every non-`--domains-file` run).
+    let domain_specs = match cli.domains_file.as_deref() {
+        Some(df) => Some(
+            discovery::domains_from_file(df)
+                .with_context(|| format!("reading --domains-file {}", df.display()))?,
+        ),
+        None => None,
+    };
+
     // Build the run-wide shared objects ONCE, up front, and reuse them for every domain shard.
-    let password = load_password(cli)?;
+    // Only read the global `--password`/`--password-file` when a shard will actually use it (see
+    // `needs_global_password`): a non-`--domains-file` run always does, preserving byte-for-byte the
+    // old behavior, while a `--domains-file` run in which EVERY spec supplies its own password_file
+    // skips the fallible read entirely — so a missing/typo'd global `--password-file` no longer
+    // aborts an all-override multi-domain run. The shared enumerator built from a `None` global
+    // password is harmless there because every shard overrides it and it is never invoked.
+    let password = if needs_global_password(domain_specs.as_deref()) {
+        load_password(cli)?
+    } else {
+        None
+    };
     // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
     // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
     // drives both the enumerate and crawl paths via the pure-Rust backend. `--domains-file` forbids
@@ -1291,10 +1410,10 @@ fn gather_smb(
     let mut all_files = Vec::new();
     let mut all_secrets = Vec::new();
 
-    if let Some(df) = cli.domains_file.as_deref() {
+    if let (Some(df), Some(specs)) = (cli.domains_file.as_deref(), domain_specs) {
         // Multi-domain: one shard per `domain[,dc[,base_dn]]` entry, each tagged with its domain.
-        let specs = discovery::domains_from_file(df)
-            .with_context(|| format!("reading --domains-file {}", df.display()))?;
+        // `specs` was parsed up front (see `domain_specs`); `df` / `domain_specs` are always both
+        // `Some` or both `None`.
         if specs.is_empty() {
             anyhow::bail!("--domains-file {} contained no domains", df.display());
         }
@@ -1306,7 +1425,26 @@ fn gather_smb(
                 domain: Some(spec.domain.as_str()),
                 base_dn: spec.base_dn.as_deref(),
             };
-            match gather_smb_one_domain(cli, pool, &rt, source, Some(&spec.domain), &shared) {
+            // A per-domain credential override is built only when the line actually supplies a
+            // username and/or password file; a plain domain line leaves this `None` so the shard
+            // reuses the run-wide shared enumerator / credential, byte-for-byte identical to before.
+            let shard_cred = if spec.username.is_some() || spec.password_file.is_some() {
+                Some(DomainCred {
+                    username: spec.username.clone(),
+                    password_file: spec.password_file.clone(),
+                })
+            } else {
+                None
+            };
+            match gather_smb_one_domain(
+                cli,
+                pool,
+                &rt,
+                source,
+                Some(&spec.domain),
+                shard_cred.as_ref(),
+                &shared,
+            ) {
                 Ok((c, s, f, sec)) => {
                     succeeded += 1;
                     all_computers.extend(c);
@@ -1329,7 +1467,7 @@ fn gather_smb(
         // Host list (no AD discovery). Precedence matches the pre-sharding code: a list wins over
         // --dc. `domain_tag = None` -> computers untagged, checkpoints keyed by host only (legacy).
         let (c, s, f, sec) =
-            gather_smb_one_domain(cli, pool, &rt, ShardSource::List, None, &shared)?;
+            gather_smb_one_domain(cli, pool, &rt, ShardSource::List, None, None, &shared)?;
         all_computers.extend(c);
         all_shares.extend(s);
         all_files.extend(f);
@@ -1342,7 +1480,7 @@ fn gather_smb(
             domain: cli.domain.as_deref(),
             base_dn: cli.base_dn.as_deref(),
         };
-        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, &rt, source, None, &shared)?;
+        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, &rt, source, None, None, &shared)?;
         all_computers.extend(c);
         all_shares.extend(s);
         all_files.extend(f);
@@ -1385,6 +1523,49 @@ mod tests {
         assert!(parse_aes_key("abc").is_err());
         // Non-hex characters.
         assert!(parse_aes_key(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn resolve_shard_user_prefers_per_domain_then_global() {
+        // Per-domain username wins over the global --username.
+        assert_eq!(
+            resolve_shard_user(Some("CORP\\svc"), Some("GLOBAL\\u")),
+            Some("CORP\\svc")
+        );
+        // Per-domain username, no global.
+        assert_eq!(
+            resolve_shard_user(Some("CORP\\svc"), None),
+            Some("CORP\\svc")
+        );
+        // No per-domain username → fall back to the global --username.
+        assert_eq!(
+            resolve_shard_user(None, Some("GLOBAL\\u")),
+            Some("GLOBAL\\u")
+        );
+        // Neither supplied → None (anonymous / caller context).
+        assert_eq!(resolve_shard_user(None, None), None);
+    }
+
+    #[test]
+    fn needs_global_password_only_when_a_shard_falls_back() {
+        let spec = |pw: Option<&str>| discovery::DomainSpec {
+            domain: "corp.local".into(),
+            dc: "dc01".into(),
+            base_dn: None,
+            username: Some("CORP\\svc".into()),
+            password_file: pw.map(PathBuf::from),
+        };
+        // A non-`--domains-file` run always uses the global credential.
+        assert!(needs_global_password(None));
+        // Every spec supplies its own password_file → global password never used.
+        let all_override = [spec(Some("a.txt")), spec(Some("b.txt"))];
+        assert!(!needs_global_password(Some(&all_override)));
+        // At least one spec lacks a password_file → it falls back to the global password.
+        let mixed = [spec(Some("a.txt")), spec(None)];
+        assert!(needs_global_password(Some(&mixed)));
+        // An empty spec list has no fallback shard, so the global password is not read.
+        let empty: [discovery::DomainSpec; 0] = [];
+        assert!(!needs_global_password(Some(&empty)));
     }
 
     #[test]
