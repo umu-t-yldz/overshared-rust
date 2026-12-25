@@ -286,10 +286,29 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
         );
     }
 
+    // --- Content-rule matches table ---
+    let mut content_rows = String::new();
+    for m in &r.content_matches {
+        let badge = match m.severity.as_str() {
+            "high" => "high",
+            "medium" => "write",
+            "low" => "read",
+            _ => "enc",
+        };
+        let _ = write!(
+            content_rows,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td><td>{}</td></tr>",
+            esc(&m.computer), esc(&m.share_name), esc(&m.relative_path), esc(&m.rule_id),
+            badge, esc(&m.severity), esc(&m.reason),
+        );
+    }
+
     let findings_rows = body_or_empty(findings_rows, 6);
     let acl_rows = body_or_empty(acl_rows, 7);
     let file_rows = body_or_empty(file_rows, 5);
     let secret_rows = body_or_empty(secret_rows, 7);
+    let content_rows = body_or_empty(content_rows, 6);
+    let n_content = r.content_matches.len();
     let computer_rows = body_or_empty(computer_rows, 4);
     let posture_block = render_posture(&crate::posture::score(ins), ins);
     let insights_block = render_insights(ins);
@@ -416,6 +435,7 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <button class="tabbtn" id="btn-acls" onclick="smTab('acls')">Shares &amp; ACLs</button>
     <button class="tabbtn" id="btn-files" onclick="smTab('files')">Interesting Files ({n_int})</button>
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
+    <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
     <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>
   </div>
 
@@ -441,6 +461,12 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <input class="search" id="f-secrets" onkeyup="smFilter('secrets')" placeholder="Filter secrets...">
     <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>File</th><th>Kind</th><th>Username</th><th>Secret</th><th>Status</th></tr></thead>
     <tbody>{secret_rows}</tbody></table>
+  </div>
+
+  <div class="tabsec" id="tab-content">
+    <input class="search" id="f-content" onkeyup="smFilter('content')" placeholder="Filter content-rule matches...">
+    <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>File</th><th>Rule</th><th>Severity</th><th>Reason</th></tr></thead>
+    <tbody>{content_rows}</tbody></table>
   </div>
 
   <div class="tabsec" id="tab-computers">
@@ -506,6 +532,8 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         acl_rows = acl_rows,
         file_rows = file_rows,
         secret_rows = secret_rows,
+        content_rows = content_rows,
+        n_content = n_content,
         computer_rows = computer_rows,
         started = esc(&r.started),
         finished = esc(&r.finished),
