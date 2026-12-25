@@ -437,6 +437,7 @@ mod tests {
                 identity: "Everyone".into(),
                 permissions: "Read".into(),
                 access_type: AccessType::Allow,
+                sid: None,
             }],
         }
     }

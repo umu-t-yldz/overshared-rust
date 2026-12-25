@@ -303,6 +303,11 @@ fn map_share(host: &str, s: EnumeratedShare) -> Share {
             } else {
                 AccessType::Deny
             },
+            sid: if a.sid.is_empty() {
+                None
+            } else {
+                Some(a.sid.clone())
+            },
         })
         .collect();
     Share {

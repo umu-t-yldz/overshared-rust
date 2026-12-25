@@ -220,6 +220,9 @@ fn mk_acl(
         identity: identity.to_string(),
         permissions: permissions.to_string(),
         access_type,
+        // The Windows-native backend resolves SIDs to display names and does not surface the raw
+        // SID here; the BloodHound export falls back to a name-keyed trustee node for these.
+        sid: None,
     }
 }
 

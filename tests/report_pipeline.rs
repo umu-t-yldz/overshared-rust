@@ -21,6 +21,7 @@ fn sample_results() -> ScanResults {
         identity: "Everyone".into(),
         permissions: "Read".into(),
         access_type: AccessType::Allow,
+        sid: None,
     }];
     let share = Share {
         computer: "FS01".into(),
