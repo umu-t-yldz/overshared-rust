@@ -48,6 +48,11 @@ impl CrawlConfig {
 /// Matches file names against interesting/sensitive patterns, classifying each hit into a
 /// human-readable **category** (used verbatim as the finding reason and as the dashboard's
 /// "interesting file categories" rollup key).
+///
+/// `Clone` so one matcher can be cloned into each async per-host/per-share crawl task (the task
+/// futures are `'static` and cannot borrow it). All fields are owned or `&'static str`, so the
+/// clone is cheap and self-contained.
+#[derive(Clone)]
 pub struct InterestingMatcher {
     /// (extension, category) — matched on a case-folded `ends_with`.
     extensions: Vec<(&'static str, &'static str)>,
