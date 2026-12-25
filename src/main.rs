@@ -12,7 +12,9 @@ use overshared::crawl;
 use overshared::diff;
 use overshared::discovery;
 use overshared::dpapi_resolve;
+use overshared::insights;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
+use overshared::posture;
 use overshared::ratelimit::RateLimiter;
 use overshared::report;
 use overshared::resume;
@@ -150,7 +152,11 @@ fn main() -> anyhow::Result<()> {
             }
         });
 
-    report::write_all(&cli.output, &results).context("writing report")?;
+    // Compute insights once and share it across the report, the CSV rollups, the posture score,
+    // and the exec summary (the O(n) insight/fingerprint pass must not run more than once).
+    let insights = insights::compute(&results);
+
+    report::write_all(&cli.output, &results, &insights).context("writing report")?;
 
     // Optional legacy-compatible export.
     match cli.compat.as_deref() {
@@ -162,6 +168,19 @@ fn main() -> anyhow::Result<()> {
         Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
     }
 
+    // Share-exposure posture score + executive summary (roadmap D1). The score trend is the delta
+    // against the diff baseline when one was supplied.
+    let posture = posture::score(&insights);
+    let trend = diff_baseline.as_ref().map(|base| {
+        let base_score = posture::score(&insights::compute(base)).score;
+        i16::from(posture.score) - i16::from(base_score)
+    });
+    let exec_md = posture::exec_summary(&posture, &insights, trend);
+    let exec_path = cli.output.join("exec-summary.md");
+    if let Err(e) = std::fs::write(&exec_path, &exec_md) {
+        warn!("writing {}: {e}", exec_path.display());
+    }
+
     // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
     // above (a missing one is reported there); an error here is a genuine write failure, not a skip.
     if let Some(base) = &diff_baseline {
@@ -170,6 +189,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    println!("{}", posture::console_line(&posture, trend));
     print_risk_summary(&results);
     println!(
         "Done. {} finding(s), {} secret(s). Output written to {}",

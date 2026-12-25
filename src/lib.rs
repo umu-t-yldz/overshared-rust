@@ -18,6 +18,7 @@ pub mod fingerprint;
 pub mod insights;
 pub mod model;
 pub mod pipeline;
+pub mod posture;
 pub mod ratelimit;
 pub mod report;
 pub mod resume;
