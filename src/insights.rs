@@ -438,6 +438,7 @@ mod tests {
                 permissions: "Read".into(),
                 access_type: AccessType::Allow,
                 sid: None,
+                access_mask: None,
             }],
         }
     }

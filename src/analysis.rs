@@ -359,6 +359,7 @@ mod tests {
                 permissions: perms.into(),
                 access_type: at,
                 sid: None,
+                access_mask: None,
             }],
         }
     }

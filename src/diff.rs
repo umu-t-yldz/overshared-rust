@@ -405,6 +405,7 @@ mod tests {
             permissions: perms.to_string(),
             access_type: AccessType::Allow,
             sid: None,
+            access_mask: None,
         }
     }
 

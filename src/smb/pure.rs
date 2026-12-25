@@ -308,6 +308,7 @@ fn map_share(host: &str, s: EnumeratedShare) -> Share {
             } else {
                 Some(a.sid.clone())
             },
+            access_mask: Some(a.mask),
         })
         .collect();
     Share {

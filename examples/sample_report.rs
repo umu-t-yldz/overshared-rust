@@ -21,6 +21,7 @@ fn acl(computer: &str, share: &str, identity: &str, perms: &str) -> ShareAcl {
         permissions: perms.into(),
         access_type: AccessType::Allow,
         sid: None,
+        access_mask: None,
     }
 }
 

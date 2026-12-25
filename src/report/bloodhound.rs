@@ -164,14 +164,71 @@ fn trustee_node(id: String, a: &ShareAcl) -> Node {
     }
 }
 
-/// Coarse access the permission string grants: `(can_read, can_write)`. A `Custom` mask is treated
-/// as read-only (its raw value is carried on the edge for an analyst to inspect) so the export does
-/// not invent a write path that may not exist.
-fn rights(permission: &str) -> (bool, bool) {
-    match permission {
-        "Full Control" | "Change" => (true, true),
-        "Read" => (true, false),
-        _ => (true, false),
+/// Coarse `(can_read, can_write)` an ACE grants. Classifies from the raw access mask when the
+/// backend provided one — precise across *every* mask, including the pure backend's non-standard
+/// `Custom` masks and the Windows-native composite strings (`Read/Write`, `Write`, …) that a
+/// whole-string match would otherwise collapse to read-only and drop the CanWrite (binary-planting)
+/// edge. Falls back to parsing the permission string only when no mask is available (old
+/// `results.json` baselines).
+fn rights(a: &ShareAcl) -> (bool, bool) {
+    match a.access_mask {
+        Some(mask) => (mask_grants_read(mask), mask_grants_write(mask)),
+        None => rights_from_str(&a.permissions),
+    }
+}
+
+fn mask_grants_read(mask: u32) -> bool {
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL) != 0
+}
+
+fn mask_grants_write(mask: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0
+}
+
+/// String fallback when no access mask is present. Recognizes the standard share buckets and the
+/// Windows-native composite forms (`Read/Write`, `Write`, `Write/Execute`, …).
+fn rights_from_str(p: &str) -> (bool, bool) {
+    let p = p.to_ascii_lowercase();
+    if p == "full control" || p == "change" {
+        return (true, true);
+    }
+    if p == "read" {
+        return (true, false);
+    }
+    let write =
+        p.contains("write") || p.contains("full") || p.contains("change") || p.contains("all");
+    // A value with no recognizable token (e.g. "Custom", a hex mask) still represents *some* access,
+    // so it surfaces as readable; its raw string is carried on the edge for an analyst.
+    let read = p.contains("read")
+        || p.contains("full")
+        || p.contains("change")
+        || p.contains("all")
+        || !write;
+    (read, write)
+}
+
+/// Rank a permission string so the most-permissive ACE wins the edge's displayed `permission`.
+fn perm_rank(p: &str) -> u8 {
+    match p {
+        "Full Control" => 5,
+        "Change" => 4,
+        _ => {
+            let l = p.to_ascii_lowercase();
+            if l.contains("write") {
+                3
+            } else if l == "read" {
+                1
+            } else {
+                2 // Custom / hex / other
+            }
+        }
     }
 }
 
@@ -211,20 +268,39 @@ pub fn build(r: &ScanResults) -> OpenGraph {
             .or_insert_with(|| share_node(sid.clone(), share));
         add_edge(&cid, &sid, EDGE_HOSTS, None);
 
+        // Aggregate each trustee's capability across all its Allow ACEs on this share, keeping the
+        // most-permissive permission label so a low-rank ACE ("Read") seen before a high-rank one
+        // ("Full Control") does not understate the edge.
+        let mut caps: BTreeMap<String, (bool, bool, String, u8)> = BTreeMap::new();
         for a in &share.acls {
             if a.access_type != AccessType::Allow {
                 continue;
             }
+            // Within one scan every ACE comes from a single backend, so a given principal is keyed
+            // consistently (pure backend: always by SID; Windows-native: always by name) — the two
+            // keyings never mix for the same trustee, so its edges don't fragment across nodes.
             let tid = trustee_id(a);
             nodes
                 .entry(tid.clone())
                 .or_insert_with(|| trustee_node(tid.clone(), a));
-            let (read, write) = rights(&a.permissions);
+            let (read, write) = rights(a);
+            let rank = perm_rank(&a.permissions);
+            let e = caps
+                .entry(tid)
+                .or_insert((false, false, a.permissions.clone(), rank));
+            e.0 |= read;
+            e.1 |= write;
+            if rank >= e.3 {
+                e.3 = rank;
+                e.2 = a.permissions.clone();
+            }
+        }
+        for (tid, (read, write, perm, _)) in caps {
             if read {
-                add_edge(&tid, &sid, EDGE_CANREAD, Some(&a.permissions));
+                add_edge(&tid, &sid, EDGE_CANREAD, Some(&perm));
             }
             if write {
-                add_edge(&tid, &sid, EDGE_CANWRITE, Some(&a.permissions));
+                add_edge(&tid, &sid, EDGE_CANWRITE, Some(&perm));
             }
         }
     }
@@ -246,6 +322,16 @@ mod tests {
     use crate::model::{Computer, ScanResults, Share, ShareAcl};
 
     fn acl(identity: &str, perms: &str, sid: Option<&str>, allow: bool) -> ShareAcl {
+        acl_mask(identity, perms, sid, allow, None)
+    }
+
+    fn acl_mask(
+        identity: &str,
+        perms: &str,
+        sid: Option<&str>,
+        allow: bool,
+        mask: Option<u32>,
+    ) -> ShareAcl {
         ShareAcl {
             computer: "FS01".into(),
             share_name: "Finance".into(),
@@ -259,6 +345,7 @@ mod tests {
                 AccessType::Deny
             },
             sid: sid.map(|s| s.into()),
+            access_mask: mask,
         }
     }
 
@@ -357,6 +444,68 @@ mod tests {
     fn read_only_has_no_write_edge() {
         let g = build(&results(vec![acl("Everyone", "Read", None, true)]));
         assert!(g.graph.edges.iter().all(|e| e.kind != EDGE_CANWRITE));
+    }
+
+    #[test]
+    fn custom_mask_with_write_bits_yields_canwrite() {
+        // Pure backend surfaces a non-standard mask as "Custom"; classification must come from the
+        // mask, so a write bit still produces a CanWrite edge.
+        let change_mask = 0x0013_01BF; // includes FILE_WRITE_DATA (0x2)
+        let g = build(&results(vec![acl_mask(
+            "Everyone",
+            "Custom",
+            None,
+            true,
+            Some(change_mask),
+        )]));
+        assert_eq!(
+            g.graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == EDGE_CANWRITE)
+                .count(),
+            1,
+            "a Custom mask with write bits must yield a CanWrite edge"
+        );
+    }
+
+    #[test]
+    fn write_only_mask_has_no_read_edge() {
+        let write_only = 0x0000_0002; // FILE_WRITE_DATA only
+        let g = build(&results(vec![acl_mask(
+            "Everyone",
+            "Custom",
+            None,
+            true,
+            Some(write_only),
+        )]));
+        assert!(g.graph.edges.iter().any(|e| e.kind == EDGE_CANWRITE));
+        assert!(g.graph.edges.iter().all(|e| e.kind != EDGE_CANREAD));
+    }
+
+    #[test]
+    fn slash_permission_string_without_mask_classifies_write() {
+        // Windows-native composite string, no mask available -> string fallback must see write.
+        let g = build(&results(vec![acl("Everyone", "Read/Write", None, true)]));
+        assert!(g.graph.edges.iter().any(|e| e.kind == EDGE_CANREAD));
+        assert!(g.graph.edges.iter().any(|e| e.kind == EDGE_CANWRITE));
+    }
+
+    #[test]
+    fn edge_label_uses_most_permissive_ace() {
+        // A "Read" ACE before a "Full Control" ACE for the same trustee: the CanRead edge label
+        // must reflect Full Control, not the earlier Read.
+        let g = build(&results(vec![
+            acl("Everyone", "Read", None, true),
+            acl("Everyone", "Full Control", None, true),
+        ]));
+        let e = g
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.kind == EDGE_CANREAD)
+            .expect("CanRead edge");
+        assert_eq!(e.properties["permission"], str_val("Full Control"));
     }
 
     #[test]
