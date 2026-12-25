@@ -5,6 +5,7 @@ pub mod compat;
 pub mod csvout;
 pub(crate) mod graph;
 pub mod html;
+pub mod reachability;
 pub mod remediation;
 
 use crate::insights::Insights;
@@ -24,6 +25,10 @@ pub fn write_all(dir: &Path, results: &ScanResults, insights: &Insights) -> anyh
     csvout::write_findings(&dir.join("findings.csv"), &results.findings)?;
     csvout::write_secrets(&dir.join("secrets.csv"), &results.secrets)?;
     csvout::write_content_matches(&dir.join("content-matches.csv"), &results.content_matches)?;
+    csvout::write_reachability(
+        &dir.join("reachability.csv"),
+        &reachability::compute(results),
+    )?;
     csvout::write_insights_summary(&dir.join("insights-summary.csv"), insights)?;
     csvout::write_insights_rollups(&dir.join("insights-rollups.csv"), insights)?;
     html::write_report(&dir.join("OverSharedReport.html"), results, insights)?;

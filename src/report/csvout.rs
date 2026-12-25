@@ -273,6 +273,54 @@ pub fn write_content_matches(path: &Path, matches: &[ContentMatch]) -> anyhow::R
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ReachRow<'a> {
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    share_path: Cow<'a, str>,
+    identity: Cow<'a, str>,
+    sid: Cow<'a, str>,
+    access: &'a str,
+    via: &'a str,
+    interesting_files: usize,
+    secrets: usize,
+    content_matches: usize,
+    data_exposure: bool,
+    role: Cow<'a, str>,
+}
+
+/// Share-reachability rows (M-v2.4): which identities reach sensitive shares, via a direct ACE or a
+/// broad group. Follows `write_content_matches`: every scanned-data string field is formula-
+/// sanitized; the tool-generated access/via tokens, counts and bool are written as-is.
+pub fn write_reachability(
+    path: &Path,
+    reach: &crate::report::reachability::Reachability,
+) -> anyhow::Result<()> {
+    use crate::report::reachability::{access_token, via_token};
+    // No rows → a header-only/empty file, intentionally consistent with write_secrets /
+    // write_content_matches (csv::Writer emits the header on first serialize).
+    let mut w = csv::Writer::from_path(path)?;
+    for row in &reach.rows {
+        let s = &row.sensitivity;
+        w.serialize(ReachRow {
+            computer: csv_sanitize(&row.computer),
+            share_name: csv_sanitize(&row.share_name),
+            share_path: csv_sanitize(row.share_path.as_deref().unwrap_or("")),
+            identity: csv_sanitize(&row.identity),
+            sid: csv_sanitize(row.sid.as_deref().unwrap_or("")),
+            access: access_token(row),
+            via: via_token(row),
+            interesting_files: s.interesting_files,
+            secrets: s.secrets,
+            content_matches: s.content_matches,
+            data_exposure: s.data_exposure,
+            role: csv_sanitize(s.role.as_deref().unwrap_or("")),
+        })?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 pub fn write_findings(path: &Path, findings: &[Finding]) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_path(path)?;
     for f in findings {

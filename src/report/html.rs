@@ -151,6 +151,35 @@ fn render_remediation(ins: &Insights) -> String {
     format!("<h2>Remediation guidance</h2><div class=\"rem\">{items}</div>")
 }
 
+/// Render the reachability `<tbody>` rows (M-v2.4): one row per `(computer, share, Allow-ACE
+/// trustee)` on a sensitive share. Columns: Computer · Share · Identity · Access · Via · Sensitive
+/// data. Reuses the existing badge classes; the generic `smTab`/`smFilter`/sort JS handles the tab.
+fn render_reachability(reach: &super::reachability::Reachability) -> String {
+    let mut rows = String::new();
+    for row in &reach.rows {
+        let (access_badge, access_lbl) = if row.can_write {
+            ("write", "Read+Write")
+        } else {
+            ("read", "Read")
+        };
+        let _ = write!(
+            rows,
+            "<tr><td>{}</td><td>{}</td><td>{}</td>\
+             <td><span class=\"badge {}\">{}</span></td>\
+             <td><span class=\"badge {}\">{}</span></td><td>{}</td></tr>",
+            esc(&row.computer),
+            esc(&row.share_name),
+            esc(&row.identity),
+            access_badge,
+            access_lbl,
+            row.via.css(),
+            esc(row.via.label()),
+            esc(&row.sensitivity.summary()),
+        );
+    }
+    rows
+}
+
 /// A `<tbody>` row set, or a centered empty-state row spanning `cols` columns.
 fn body_or_empty(rows: String, cols: usize) -> String {
     if rows.is_empty() {
@@ -309,6 +338,10 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     let secret_rows = body_or_empty(secret_rows, 7);
     let content_rows = body_or_empty(content_rows, 6);
     let n_content = r.content_matches.len();
+    // --- Reachability table (M-v2.4): who reaches sensitive shares, direct ACE vs broad group ---
+    let reach = super::reachability::compute(r);
+    let n_reach = reach.rows.len();
+    let reach_rows = body_or_empty(render_reachability(&reach), 6);
     let computer_rows = body_or_empty(computer_rows, 4);
     let posture_block = render_posture(&crate::posture::score(ins), ins);
     let insights_block = render_insights(ins);
@@ -440,6 +473,7 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <button class="tabbtn" id="btn-files" onclick="smTab('files')">Interesting Files ({n_int})</button>
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
     <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
+    <button class="tabbtn" id="btn-reach" onclick="smTab('reach')">Reachability ({n_reach})</button>
     <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>
   </div>
 
@@ -471,6 +505,12 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <input class="search" id="f-content" onkeyup="smFilter('content')" placeholder="Filter content-rule matches...">
     <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>File</th><th>Rule</th><th>Severity</th><th>Reason</th></tr></thead>
     <tbody>{content_rows}</tbody></table>
+  </div>
+
+  <div class="tabsec" id="tab-reach">
+    <input class="search" id="f-reach" onkeyup="smFilter('reach')" placeholder="Filter reachability...">
+    <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>Identity</th><th>Access</th><th>Via</th><th>Sensitive data</th></tr></thead>
+    <tbody>{reach_rows}</tbody></table>
   </div>
 
   <div class="tabsec" id="tab-computers">
@@ -538,6 +578,8 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         secret_rows = secret_rows,
         content_rows = content_rows,
         n_content = n_content,
+        reach_rows = reach_rows,
+        n_reach = n_reach,
         computer_rows = computer_rows,
         started = esc(&r.started),
         finished = esc(&r.finished),
