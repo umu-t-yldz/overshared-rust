@@ -178,10 +178,11 @@ fn main() -> anyhow::Result<()> {
         warn!("writing {}: {e}", exec_path.display());
     }
 
-    // Optional drift diff against the previously-loaded baseline.
+    // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
+    // above (a missing one is reported there); an error here is a genuine write failure, not a skip.
     if let Some(base) = &diff_baseline {
         if let Err(e) = run_scan_diff(base, &cli.output, &results) {
-            warn!("scan diff skipped: {e:#}");
+            warn!("writing scan diff failed: {e:#}");
         }
     }
 
@@ -261,8 +262,12 @@ fn run_scan_diff(
         .with_context(|| format!("flushing {}", json_path.display()))?;
 
     let csv_path = output.join("scan-diff.csv");
-    std::fs::write(&csv_path, d.to_csv())
-        .with_context(|| format!("writing {}", csv_path.display()))?;
+    if let Err(e) = std::fs::write(&csv_path, d.to_csv()) {
+        // Keep the two artifacts consistent: if the CSV write fails after the JSON succeeded,
+        // remove the now-orphaned JSON so a consumer never reads a stale/half-written diff set.
+        let _ = std::fs::remove_file(&json_path);
+        return Err(anyhow::Error::new(e).context(format!("writing {}", csv_path.display())));
+    }
 
     println!("{}", d.summary_line());
     if d.is_unchanged() {

@@ -145,8 +145,11 @@ struct SecretRow<'a> {
     relative_path: Cow<'a, str>,
     kind: Cow<'a, str>,
     username: Cow<'a, str>,
-    // The secret value is scanned file content and may itself begin with a formula trigger, so it
-    // is sanitized like any other cell.
+    // The secret value is a recovered credential that an operator copies verbatim to authenticate,
+    // so it must be preserved byte-for-byte — it is NOT formula-sanitized (prefixing a `'` would
+    // corrupt a password beginning with `=`/`-`/`+`/`@`). The csv crate still RFC-quotes it, and
+    // results.json carries the authoritative value. This one cell trades Excel formula-injection
+    // hardening for credential fidelity, which is the whole point of the column.
     secret: Cow<'a, str>,
     note: Cow<'a, str>,
     decrypted: bool,
@@ -162,7 +165,8 @@ pub fn write_secrets(path: &Path, secrets: &[SecretFinding]) -> anyhow::Result<(
             relative_path: csv_sanitize(&s.relative_path),
             kind: csv_sanitize(&s.kind),
             username: csv_sanitize(s.username.as_deref().unwrap_or("")),
-            secret: csv_sanitize(s.secret.as_deref().unwrap_or("")),
+            // NOT sanitized — see SecretRow::secret: the credential must stay byte-exact.
+            secret: Cow::Borrowed(s.secret.as_deref().unwrap_or("")),
             note: csv_sanitize(s.note.as_deref().unwrap_or("")),
             decrypted: s.decrypted,
         })?;
