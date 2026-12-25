@@ -206,6 +206,14 @@ pub struct Cli {
     #[arg(long, value_name = "SID")]
     pub dpapi_sid: Option<String>,
 
+    /// Recover DPAPI master keys that no supplied credential can unseal by asking the domain
+    /// controller to decrypt their domain-backup key via MS-BKRP (`BackuprKey` RESTORE over a
+    /// Kerberos-sealed pipe). Needs `--dc` (the DC's Kerberos SPN host/FQDN, not an IP),
+    /// `--username`, `--password`, and `--domain` (the realm). For authorized assessment of a
+    /// domain you control.
+    #[arg(long, default_value_t = false)]
+    pub dpapi_backupkey: bool,
+
     /// Also emit a BloodHound CE OpenGraph JSON (`bloodhound.json`) of the share edges —
     /// Computer→Share (hosts) and Trustee→Share (CanRead/CanWrite) — for ingest into BloodHound.
     /// Trustees are keyed by SID (pure-Rust backend) so they align with existing AD principal

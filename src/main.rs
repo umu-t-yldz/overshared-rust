@@ -12,6 +12,7 @@ use overshared::content_rules;
 use overshared::crawl;
 use overshared::diff;
 use overshared::discovery;
+use overshared::dpapi_online;
 use overshared::dpapi_resolve;
 use overshared::insights;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
@@ -79,13 +80,49 @@ fn main() -> anyhow::Result<()> {
             password: load_password(&cli)?,
             nt_hash: nt_hash_bytes(&cli),
         };
+        // Local pass: harvest master-key files and unseal what the supplied credential can. The
+        // summary is logged only when a credential was actually supplied (otherwise a bare harvest
+        // count reads like a failed decrypt the operator never asked for).
+        let (mut resolver, mut stats) = dpapi_resolve::build_resolver(&files, &cred);
         if cred.has_secret() {
-            let stats = dpapi_resolve::resolve(&files, &mut secrets, &cred);
+            stats.decrypted = dpapi_resolve::apply_resolver(&resolver, &mut secrets);
             if stats.harvested > 0 || stats.decrypted > 0 {
                 info!(
                     "DPAPI: harvested {} master-key file(s), unsealed {}, decrypted {} finding(s)",
                     stats.harvested, stats.unsealed, stats.decrypted
                 );
+            }
+        }
+
+        // 3e. Online (domain-wide) recovery (roadmap M-v2.3): for master keys no local credential
+        // unsealed, ask the DC to decrypt their domain-backup key via MS-BKRP RESTORE.
+        if cli.dpapi_backupkey {
+            match online_dpapi_auth(&cli)? {
+                Some(auth) => {
+                    let pending = dpapi_resolve::pending_domain_keys(&files, &resolver);
+                    if pending.is_empty() {
+                        info!("DPAPI/BKRP: no unresolved domain-backed master keys to recover");
+                    } else {
+                        match dpapi_online::recover(&auth, &pending) {
+                            Ok(recovered) => {
+                                let extra = dpapi_resolve::apply_recovered(
+                                    &mut resolver,
+                                    &recovered,
+                                    &mut secrets,
+                                );
+                                info!(
+                                    "DPAPI/BKRP: DC recovered {} of {} master key(s), decrypted {extra} more finding(s)",
+                                    recovered.len(),
+                                    pending.len()
+                                );
+                            }
+                            Err(e) => warn!("DPAPI/BKRP online recovery failed: {e:#}"),
+                        }
+                    }
+                }
+                None => warn!(
+                    "--dpapi-backupkey needs --dc (the DC's Kerberos host/FQDN), --username, --password and --domain"
+                ),
             }
         }
     }
@@ -408,6 +445,30 @@ fn scan_for_secrets(
             overshared::secrets::scan_files(files, overshared::secrets::DEFAULT_MAX_SECRET_FILE)
         })
     }
+}
+
+/// Build the DC auth for online DPAPI recovery (`--dpapi-backupkey`) from the CLI, or `None` when
+/// the required `--dc`/`--domain`/`--username`/`--password` are not all present.
+fn online_dpapi_auth(cli: &Cli) -> anyhow::Result<Option<dpapi_online::DcAuth>> {
+    let (Some(dc), Some(realm), Some(user)) = (
+        cli.dc.as_deref().filter(|s| !s.is_empty()),
+        cli.domain.as_deref().filter(|s| !s.is_empty()),
+        cli.username.as_deref().filter(|s| !s.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let Some(password) = load_password(cli)? else {
+        return Ok(None);
+    };
+    // Bare account name (drop a DOMAIN\ prefix or @REALM suffix).
+    let user = user.rsplit('\\').next().unwrap_or(user);
+    let user = user.split('@').next().unwrap_or(user);
+    Ok(Some(dpapi_online::DcAuth {
+        dc: dc.to_string(),
+        realm: realm.to_string(),
+        username: user.to_string(),
+        password,
+    }))
 }
 
 /// SMB gather: AD/host discovery â†’ TCP/445 reachability â†’ share+ACL enumeration â†’ crawl.

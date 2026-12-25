@@ -14,6 +14,7 @@ pub mod content_rules;
 pub mod crawl;
 pub mod diff;
 pub mod discovery;
+pub mod dpapi_online;
 pub mod dpapi_resolve;
 pub mod fingerprint;
 pub mod insights;
