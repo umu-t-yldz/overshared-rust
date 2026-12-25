@@ -76,16 +76,18 @@ fn main() -> anyhow::Result<()> {
             password: load_password(&cli)?,
             nt_hash: nt_hash_bytes(&cli),
         };
-        // Local pass: harvest master-key files and unseal what the supplied credential can.
+        // Local pass: harvest master-key files and unseal what the supplied credential can. The
+        // summary is logged only when a credential was actually supplied (otherwise a bare harvest
+        // count reads like a failed decrypt the operator never asked for).
         let (mut resolver, mut stats) = dpapi_resolve::build_resolver(&files, &cred);
         if cred.has_secret() {
             stats.decrypted = dpapi_resolve::apply_resolver(&resolver, &mut secrets);
-        }
-        if stats.harvested > 0 || stats.decrypted > 0 {
-            info!(
-                "DPAPI: harvested {} master-key file(s), unsealed {}, decrypted {} finding(s)",
-                stats.harvested, stats.unsealed, stats.decrypted
-            );
+            if stats.harvested > 0 || stats.decrypted > 0 {
+                info!(
+                    "DPAPI: harvested {} master-key file(s), unsealed {}, decrypted {} finding(s)",
+                    stats.harvested, stats.unsealed, stats.decrypted
+                );
+            }
         }
 
         // 3e. Online (domain-wide) recovery (roadmap M-v2.3): for master keys no local credential

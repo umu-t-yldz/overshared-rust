@@ -3,7 +3,9 @@
 //! recovered master key decrypts a DPAPI blob. For authorized testing against a lab DC.
 //!
 //!   SMB_PASS=<pw> cargo run -p overshared --example dpapi_online_check -- \
-//!       <masterkey-file> <blob-hex> <kdc> <realm> <username> <dc-fqdn>
+//!       <masterkey-file> <blob-hex> <dc-fqdn> <realm> <username>
+//!
+//! `<dc-fqdn>` is the DC's Kerberos SPN host (used as both the KDC and the sealed-RPC target).
 
 use overshared::dpapi_online::{self, DcAuth};
 use sm_secrets::dpapi::{DpapiBlob, MasterKeyFile, Resolver};
@@ -20,17 +22,21 @@ fn main() {
         .filter_level(log::LevelFilter::Info)
         .init();
     let a: Vec<String> = std::env::args().collect();
-    if a.len() < 7 {
-        eprintln!("usage: SMB_PASS=<pw> dpapi_online_check <mkfile> <blob-hex> <kdc> <realm> <user> <dc-fqdn>");
+    if a.len() < 6 {
+        eprintln!(
+            "usage: SMB_PASS=<pw> dpapi_online_check <mkfile> <blob-hex> <dc-fqdn> <realm> <user>"
+        );
         std::process::exit(64);
     }
-    let (mkfile, blob_hex, kdc, realm, user) = (&a[1], &a[2], &a[3], &a[4], &a[5]);
-    let _dc_fqdn = &a[6];
+    let (mkfile, blob_hex, dc, realm, user) = (&a[1], &a[2], &a[3], &a[4], &a[5]);
     let pw = std::env::var("SMB_PASS").expect("set SMB_PASS");
 
     let mk_raw = std::fs::read(mkfile).expect("read master-key file");
     let mkf = MasterKeyFile::parse(&mk_raw).expect("parse master-key file");
-    let dk = mkf.domain_key.as_ref().expect("master-key file has a DomainKey");
+    let dk = mkf
+        .domain_key
+        .as_ref()
+        .expect("master-key file has a DomainKey");
     println!(
         "[*] master-key file GUID {} — DomainKey secret {} bytes",
         mkf.guid,
@@ -38,7 +44,7 @@ fn main() {
     );
 
     let auth = DcAuth {
-        dc: kdc.clone(),
+        dc: dc.clone(),
         realm: realm.clone(),
         username: user.clone(),
         password: pw,
@@ -54,7 +60,10 @@ fn main() {
 
     let blob = unhex(blob_hex);
     let parsed = DpapiBlob::parse(&blob).expect("parse blob");
-    println!("[*] blob references master-key GUID {}", parsed.masterkey_guid());
+    println!(
+        "[*] blob references master-key GUID {}",
+        parsed.masterkey_guid()
+    );
 
     let mut r = Resolver::new();
     r.add_resolved(mkf.guid.clone(), mk.clone());

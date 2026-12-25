@@ -85,15 +85,12 @@ async fn recover_async(
     Ok(out)
 }
 
-/// The RESTORE response for a DPAPI domain key is the cleartext master key; take its 64-byte key.
+/// The ClientWrap RESTORE response for a DPAPI domain key is the 64-byte cleartext master key.
+/// Only an exact 64-byte response is accepted; any other length is rejected (and logged by the
+/// caller with the raw length) rather than guessing which 64 bytes are the key — a wrong slice
+/// would seed a bad key that silently fails to decrypt.
 fn masterkey_from_restore(plain: &[u8]) -> Option<Vec<u8>> {
-    // Windows master keys are 64 bytes. Some responses carry the key at the end after a small
-    // header; prefer an exact 64-byte response, else take the trailing 64 bytes.
-    match plain.len() {
-        0..=63 => None,
-        64 => Some(plain.to_vec()),
-        n => Some(plain[n - 64..].to_vec()),
-    }
+    (plain.len() == 64).then(|| plain.to_vec())
 }
 
 #[cfg(test)]
@@ -101,13 +98,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masterkey_from_restore_takes_64_bytes() {
+    fn masterkey_from_restore_accepts_only_64_bytes() {
         assert!(masterkey_from_restore(&[0u8; 32]).is_none());
         assert_eq!(masterkey_from_restore(&[7u8; 64]).unwrap().len(), 64);
-        // Trailing 64 of a longer response.
-        let mut v = vec![0u8; 8];
-        v.extend_from_slice(&[9u8; 64]);
-        let mk = masterkey_from_restore(&v).unwrap();
-        assert_eq!(mk, vec![9u8; 64]);
+        // A longer response is rejected (not blindly sliced) — the caller logs the raw length.
+        assert!(masterkey_from_restore(&[9u8; 80]).is_none());
+        assert!(masterkey_from_restore(&[]).is_none());
     }
 }

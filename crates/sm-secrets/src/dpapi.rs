@@ -468,14 +468,18 @@ impl MasterKeyFile {
         let domain_len = c.u64()? as usize;
         let mk_bytes = c.take(mk_len)?;
         let masterkey = MasterKey::parse(mk_bytes);
-        // The DomainKey follows the master, backup, and credhist sections in order.
-        let _backup = c.take(backup_len)?;
-        let _credhist = c.take(credhist_len)?;
-        let domain_key = if domain_len > 0 {
-            c.take(domain_len).and_then(DomainKey::parse)
-        } else {
-            None
-        };
+        // The DomainKey follows the master, backup, and credhist sections — but it is strictly
+        // best-effort: a truncated/partial capture (or a bogus trailing length) must still yield the
+        // master key for the local-unseal path. The inner closure localizes the `?` so a failure
+        // only drops `domain_key`, never the whole parse.
+        let domain_key = (|| -> Option<DomainKey> {
+            c.take(backup_len)?;
+            c.take(credhist_len)?;
+            if domain_len == 0 {
+                return None;
+            }
+            DomainKey::parse(c.take(domain_len)?)
+        })();
         Some(Self {
             guid,
             masterkey,
@@ -725,6 +729,23 @@ mod tests {
         assert_eq!(mkf.guid, guid_str);
         let domain = mkf.domain_key.expect("domain key present");
         assert_eq!(domain.secret, secret);
+    }
+
+    #[test]
+    fn masterkey_file_parses_even_if_trailing_sections_truncated() {
+        // Regression: the DomainKey is best-effort. A capture truncated after the master-key
+        // section must still parse and still unseal locally (domain_key simply absent).
+        let raw = unhex(MKF_HEX);
+        let mk_len = u64::from_le_bytes(raw[96..104].try_into().unwrap()) as usize;
+        let truncated = &raw[..128 + mk_len + 4]; // header + full master key + into the backup section
+        let mkf = MasterKeyFile::parse(truncated).expect("parse must still succeed");
+        assert!(mkf.domain_key.is_none());
+        let key = mkf
+            .masterkey
+            .expect("master key present")
+            .decrypt(&unhex(USER_KEY))
+            .expect("still decrypts");
+        assert_eq!(key, unhex(SYSTEM_MASTER_KEY));
     }
 
     #[test]
