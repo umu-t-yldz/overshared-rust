@@ -11,13 +11,11 @@
 //! `--crawl-admin` or a copied profile share). Wrong credential / unrelated blobs simply don't
 //! resolve — nothing is fabricated, and an unverified signature is labelled as such.
 //!
-//! **Online (domain-wide) recovery — deferred integration point.** For a master key that *no*
-//! local credential can unseal, the DC can decrypt it server-side via MS-BKRP RESTORE
-//! ([`sm_smb::bkrp::restore_secret`], the RPC is implemented + dispatch-verified over the sealed
-//! pipe): hand it the master-key file's domain-backup portion and it returns the cleartext master
-//! key, which then seeds [`Resolver::add_resolved`] exactly like a locally-unsealed one. Wiring the
-//! harvest → extract-domain-blob → RESTORE → `add_resolved` flow through a live DC connection is
-//! left as future work (needs a harvested domain-user master key to verify end-to-end).
+//! **Online (domain-wide) recovery.** For a master key that *no* local credential can unseal, the
+//! DC can decrypt it server-side via MS-BKRP RESTORE: [`pending_domain_keys`] collects each
+//! unresolved master key's domain-backup secret, [`crate::dpapi_online::recover`] hands those to
+//! the DC over the sealed pipe and returns the cleartext master keys, and [`apply_recovered`] seeds
+//! them into the resolver and re-decrypts the findings. This is gated behind `--dpapi-backupkey`.
 
 use crate::model::{FileEntry, SecretFinding};
 use sm_secrets::dpapi::{self, DpapiBlob, Resolver};
@@ -85,7 +83,7 @@ fn read_bytes(f: &FileEntry) -> Option<Vec<u8>> {
 }
 
 /// Build a resolver from every master-key file among `files`, unsealing what `cred` can.
-pub(crate) fn build_resolver(files: &[FileEntry], cred: &DpapiCred) -> (Resolver, DpapiStats) {
+pub fn build_resolver(files: &[FileEntry], cred: &DpapiCred) -> (Resolver, DpapiStats) {
     let mut resolver = Resolver::new();
     let mut stats = DpapiStats::default();
     for f in files {
@@ -106,9 +104,51 @@ pub(crate) fn build_resolver(files: &[FileEntry], cred: &DpapiCred) -> (Resolver
     (resolver, stats)
 }
 
+/// Collect `(master-key GUID, domain-key RESTORE secret)` for every harvested master-key file that
+/// `resolver` could NOT unseal locally and that carries a domain-backup key — the inputs for the
+/// online DC recovery path ([`crate::dpapi_online`]). Deduped by GUID.
+pub fn pending_domain_keys(files: &[FileEntry], resolver: &Resolver) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for f in files {
+        if f.is_dir || !dpapi::is_masterkey_filename(base_name(&f.unc_path)) {
+            continue;
+        }
+        let Some(raw) = read_bytes(f) else {
+            continue;
+        };
+        let Some(mkf) = dpapi::MasterKeyFile::parse(&raw) else {
+            continue;
+        };
+        if resolver.masterkey(&mkf.guid).is_some() {
+            continue; // already unsealed with a local credential
+        }
+        let Some(dk) = mkf.domain_key else {
+            continue;
+        };
+        if seen.insert(mkf.guid.clone()) {
+            out.push((mkf.guid, dk.secret));
+        }
+    }
+    out
+}
+
+/// Seed the resolver with DC-recovered `(guid, master key)` pairs, then re-decrypt the findings.
+/// Returns how many additional findings were decrypted.
+pub fn apply_recovered(
+    resolver: &mut Resolver,
+    recovered: &[(String, Vec<u8>)],
+    secrets: &mut [SecretFinding],
+) -> usize {
+    for (guid, key) in recovered {
+        resolver.add_resolved(guid.clone(), key.clone());
+    }
+    apply_resolver(resolver, secrets)
+}
+
 /// Decrypt every DPAPI-`encrypted` finding the resolver can unseal, mutating it in place. Returns
 /// the number decrypted.
-pub(crate) fn apply_resolver(resolver: &Resolver, secrets: &mut [SecretFinding]) -> usize {
+pub fn apply_resolver(resolver: &Resolver, secrets: &mut [SecretFinding]) -> usize {
     if resolver.is_empty() {
         return 0;
     }

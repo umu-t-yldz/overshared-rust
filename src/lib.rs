@@ -12,6 +12,7 @@ pub mod analysis;
 pub mod cli;
 pub mod crawl;
 pub mod discovery;
+pub mod dpapi_online;
 pub mod dpapi_resolve;
 pub mod fingerprint;
 pub mod insights;

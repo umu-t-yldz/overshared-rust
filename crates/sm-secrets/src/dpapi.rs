@@ -447,6 +447,8 @@ fn derive_blob_key(
 pub struct MasterKeyFile {
     pub guid: String,
     pub masterkey: Option<MasterKey>,
+    /// The DomainKey section, present when the master key was backed up to the domain controller.
+    pub domain_key: Option<DomainKey>,
 }
 
 impl MasterKeyFile {
@@ -461,12 +463,50 @@ impl MasterKeyFile {
         let _policy = c.u32()?;
         let _flags = c.u32()?;
         let mk_len = c.u64()? as usize;
-        let _backup_len = c.u64()?;
-        let _credhist_len = c.u64()?;
-        let _domain_len = c.u64()?;
+        let backup_len = c.u64()? as usize;
+        let credhist_len = c.u64()? as usize;
+        let domain_len = c.u64()? as usize;
         let mk_bytes = c.take(mk_len)?;
         let masterkey = MasterKey::parse(mk_bytes);
-        Some(Self { guid, masterkey })
+        // The DomainKey follows the master, backup, and credhist sections in order.
+        let _backup = c.take(backup_len)?;
+        let _credhist = c.take(credhist_len)?;
+        let domain_key = if domain_len > 0 {
+            c.take(domain_len).and_then(DomainKey::parse)
+        } else {
+            None
+        };
+        Some(Self {
+            guid,
+            masterkey,
+            domain_key,
+        })
+    }
+}
+
+/// The domain-backup portion of a [`MasterKeyFile`] (MS-BKRP DomainKey). Its `secret` is a
+/// ClientSideWrapped blob encrypted with the DC's RSA backup public key — the DC can decrypt it
+/// back to the cleartext master key via MS-BKRP `BackuprKey(RESTORE)`.
+#[derive(Clone, Debug)]
+pub struct DomainKey {
+    /// The master-key GUID this DomainKey belongs to (should match the file's `guid`).
+    pub guid_masterkey: String,
+    /// The DC-decryptable secret to hand to `BackuprKey(RESTORE)`.
+    pub secret: Vec<u8>,
+}
+
+impl DomainKey {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let mut c = Cur::new(raw);
+        let _version = c.u32()?;
+        let secret_len = c.u32()? as usize;
+        let _access_check_len = c.u32()? as usize;
+        let guid_raw: [u8; 16] = c.take(16)?.try_into().ok()?;
+        let secret = c.take(secret_len)?.to_vec();
+        Some(Self {
+            guid_masterkey: guid_to_string(&guid_raw),
+            secret,
+        })
     }
 }
 
@@ -650,6 +690,41 @@ mod tests {
         let mk = mkf.masterkey.expect("has master key");
         let key = mk.decrypt(&unhex(USER_KEY)).expect("decrypt master key");
         assert_eq!(key, unhex(SYSTEM_MASTER_KEY));
+    }
+
+    #[test]
+    fn masterkey_file_exposes_domain_key_secret() {
+        // Build a minimal master-key file whose only populated section is the DomainKey, and
+        // confirm its RESTORE secret (the DC-decryptable ClientSideWrapped blob) is extracted.
+        let guid_str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"; // 36 chars -> 72 bytes UTF-16LE
+        let secret: Vec<u8> = (0u8..48).collect();
+        let mut dk = Vec::new();
+        dk.extend_from_slice(&2u32.to_le_bytes()); // version
+        dk.extend_from_slice(&(secret.len() as u32).to_le_bytes()); // secret len
+        dk.extend_from_slice(&0u32.to_le_bytes()); // access-check len
+        dk.extend_from_slice(&[0x11u8; 16]); // guidMasterKey (binary)
+        dk.extend_from_slice(&secret);
+
+        let mut f = Vec::new();
+        f.extend_from_slice(&2u32.to_le_bytes()); // version
+        f.extend_from_slice(&0u32.to_le_bytes()); // unk1
+        f.extend_from_slice(&0u32.to_le_bytes()); // unk2
+        for u in guid_str.encode_utf16() {
+            f.extend_from_slice(&u.to_le_bytes()); // 72-byte GUID header
+        }
+        f.extend_from_slice(&0u32.to_le_bytes()); // unknown
+        f.extend_from_slice(&0u32.to_le_bytes()); // policy
+        f.extend_from_slice(&0u32.to_le_bytes()); // flags
+        f.extend_from_slice(&0u64.to_le_bytes()); // mk_len
+        f.extend_from_slice(&0u64.to_le_bytes()); // backup_len
+        f.extend_from_slice(&0u64.to_le_bytes()); // credhist_len
+        f.extend_from_slice(&(dk.len() as u64).to_le_bytes()); // domain_len
+        f.extend_from_slice(&dk);
+
+        let mkf = MasterKeyFile::parse(&f).expect("parse mkf");
+        assert_eq!(mkf.guid, guid_str);
+        let domain = mkf.domain_key.expect("domain key present");
+        assert_eq!(domain.secret, secret);
     }
 
     #[test]
