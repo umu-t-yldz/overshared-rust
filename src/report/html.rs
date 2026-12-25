@@ -160,6 +160,30 @@ fn body_or_empty(rows: String, cols: usize) -> String {
     }
 }
 
+/// Render the share-exposure posture banner (score + grade + top drivers) for the top of the
+/// report. See [`crate::posture`].
+fn render_posture(ps: &crate::posture::PostureScore, ins: &Insights) -> String {
+    let head = esc(&crate::posture::headline(ps, ins));
+    let drivers = if ps.drivers.is_empty() {
+        "No excessive-exposure findings.".to_string()
+    } else {
+        ps.drivers
+            .iter()
+            .map(|d| format!("{} (+{})", esc(&d.category), d.points))
+            .collect::<Vec<_>>()
+            .join(" &middot; ")
+    };
+    format!(
+        "<div class=\"posture\"><div class=\"grade grade-{g}\">{g}</div>\
+         <div class=\"pbody\">\
+         <div class=\"pscore\">Share-exposure score: {score}/100 &middot; Grade {g}</div>\
+         <div class=\"phead\">{head}</div>\
+         <div class=\"pdrivers\">{drivers}</div></div></div>",
+        g = ps.grade,
+        score = ps.score,
+    )
+}
+
 pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
     let ins = crate::insights::compute(r);
     let s = &ins.summary;
@@ -268,6 +292,7 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
     let file_rows = body_or_empty(file_rows, 5);
     let secret_rows = body_or_empty(secret_rows, 7);
     let computer_rows = body_or_empty(computer_rows, 4);
+    let posture_block = render_posture(&crate::posture::score(&ins), &ins);
     let insights_block = render_insights(&ins);
     let exposure_block = render_exposure(&r.findings);
     let remediation_block = render_remediation(&ins);
@@ -296,6 +321,17 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
   .card.write .n {{ color:#E8640C; }}
   .card.read .n {{ color:#C9A227; }}
   .card.secrets .n {{ color:#2E7D32; }}
+  .posture {{ display:flex; align-items:center; gap:20px; background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:16px 22px; margin-bottom:22px; border-left:6px solid #F56A00; }}
+  .posture .grade {{ font-size:38px; font-weight:800; width:62px; height:62px; display:flex; align-items:center; justify-content:center; border-radius:10px; color:#fff; flex:0 0 auto; }}
+  .posture .pbody {{ flex:1; }}
+  .posture .pscore {{ font-size:15px; font-weight:700; color:#07142A; }}
+  .posture .phead {{ font-size:13px; color:#444; margin:4px 0 6px; }}
+  .posture .pdrivers {{ font-size:12px; color:#666; }}
+  .grade-A {{ background:#2E7D32; }}
+  .grade-B {{ background:#6AA84F; }}
+  .grade-C {{ background:#C9A227; }}
+  .grade-D {{ background:#E8640C; }}
+  .grade-F {{ background:#CE112D; }}
   h2 {{ color:#07142A; font-size:16px; margin:4px 0 10px; }}
   .ins-grid {{ display:flex; gap:14px; flex-wrap:wrap; margin-bottom:8px; }}
   .ins-col {{ background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:12px 16px; flex:1; min-width:260px; }}
@@ -349,10 +385,12 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
 </head>
 <body>
 <div class="topbar">
-  <span class="mark">SHARE<span class="accent">MAPPER</span></span>
+  <span class="mark">over<span class="accent">Shared</span></span>
   <span class="domain">{domain}</span>
 </div>
 <div class="wrap">
+  {posture_block}
+
   <div class="cards">
     <div class="card"><div class="n">{c_total}</div><div class="l">Computers</div></div>
     <div class="card"><div class="n">{c_reach}</div><div class="l">445 Open</div></div>
@@ -460,6 +498,7 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         data_exposed_h = esc(&crate::insights::human_bytes(s.bytes_exposed)),
         n_exposed = s.files_exposed,
         n_find = s.findings_total,
+        posture_block = posture_block,
         insights_block = insights_block,
         graph_block = graph_block,
         exposure_block = exposure_block,
