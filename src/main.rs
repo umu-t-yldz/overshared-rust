@@ -9,6 +9,7 @@ use std::time::Duration;
 use overshared::analysis::{self, AnalysisConfig};
 use overshared::cli::Cli;
 use overshared::crawl;
+use overshared::diff;
 use overshared::discovery;
 use overshared::dpapi_resolve;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
@@ -145,6 +146,13 @@ fn main() -> anyhow::Result<()> {
         Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
     }
 
+    // Optional drift diff against a previous run.
+    if let Some(baseline) = cli.diff.as_deref() {
+        if let Err(e) = run_scan_diff(baseline, &cli.output, &results) {
+            warn!("scan diff skipped: {e:#}");
+        }
+    }
+
     print_risk_summary(&results);
     println!(
         "Done. {} finding(s), {} secret(s). Output written to {}",
@@ -195,6 +203,52 @@ fn print_risk_summary(r: &ScanResults) {
     if let Some((ident, n)) = top {
         println!("Most-exposed trustee: '{ident}' ({n} share finding(s))");
     }
+}
+
+/// Compute and persist a share-exposure drift diff of the current scan against a previously-saved
+/// run. `baseline` is either a `results.json` file or an output directory containing one. Writes
+/// `scan-diff.json` + `scan-diff.csv` into `output` and prints a one-line summary. A missing or
+/// unreadable baseline is reported to the caller (which downgrades it to a warning), never fatal.
+fn run_scan_diff(
+    baseline: &std::path::Path,
+    output: &std::path::Path,
+    results: &ScanResults,
+) -> anyhow::Result<()> {
+    // Resolve a directory argument to the results.json inside it.
+    let baseline_file = if baseline.is_dir() {
+        baseline.join("results.json")
+    } else {
+        baseline.to_path_buf()
+    };
+    if !baseline_file.exists() {
+        anyhow::bail!(
+            "baseline {} not found (first run? nothing to diff against)",
+            baseline_file.display()
+        );
+    }
+    let f = std::fs::File::open(&baseline_file)
+        .with_context(|| format!("opening baseline {}", baseline_file.display()))?;
+    let base: ScanResults = serde_json::from_reader(std::io::BufReader::new(f))
+        .with_context(|| format!("parsing baseline {}", baseline_file.display()))?;
+
+    let d = diff::diff(&base, results);
+
+    let json_path = output.join("scan-diff.json");
+    let jf = std::fs::File::create(&json_path)
+        .with_context(|| format!("creating {}", json_path.display()))?;
+    serde_json::to_writer_pretty(std::io::BufWriter::new(jf), &d)?;
+
+    let csv_path = output.join("scan-diff.csv");
+    std::fs::write(&csv_path, d.to_csv())
+        .with_context(|| format!("writing {}", csv_path.display()))?;
+
+    println!("{}", d.summary_line());
+    if d.is_unchanged() {
+        println!("No share-exposure drift since {}.", base.finished);
+    } else {
+        info!("wrote scan diff to {}", json_path.display());
+    }
+    Ok(())
 }
 
 /// Build the interesting-file matcher, folding in any operator-supplied `--interesting-ext` /
