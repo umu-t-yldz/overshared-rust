@@ -47,14 +47,15 @@ pub fn extract(bytes: &[u8], kind: Kind) -> Option<String> {
     let entries = zip::entries(bytes).ok()?;
     let mut text = String::new();
     for e in &entries {
-        if text.len() >= MAX_TEXT {
-            break;
-        }
         if wants(kind, &e.name) {
             if let Ok(raw) = zip::read_entry(bytes, e, MAX_ENTRY) {
                 strip_xml_into(&String::from_utf8_lossy(&raw), &mut text);
                 text.push('\n');
             }
+        }
+        if text.len() >= MAX_TEXT {
+            super::truncate_on_boundary(&mut text, MAX_TEXT);
+            break;
         }
     }
     if text.trim().is_empty() {
@@ -69,14 +70,15 @@ pub fn extract_zip(bytes: &[u8]) -> Option<String> {
     let entries = zip::entries(bytes).ok()?;
     let mut text = String::new();
     for e in &entries {
-        if text.len() >= MAX_TEXT {
-            break;
-        }
         if is_textlike(&e.name) {
             if let Ok(raw) = zip::read_entry(bytes, e, MAX_ENTRY) {
                 text.push_str(&String::from_utf8_lossy(&raw));
                 text.push('\n');
             }
+        }
+        if text.len() >= MAX_TEXT {
+            super::truncate_on_boundary(&mut text, MAX_TEXT);
+            break;
         }
     }
     if text.trim().is_empty() {

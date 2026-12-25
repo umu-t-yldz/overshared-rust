@@ -76,9 +76,20 @@ impl ContentRule {
         !self.content_any.is_empty() || !self.content_all.is_empty() || self.min_entropy > 0.0
     }
 
-    /// Cheap metadata gate (extension / name / path) — no content read.
-    fn matches_meta(&self, name_lower: &str, path_lower: &str, ext_lower: &str) -> bool {
-        if !self.extensions.is_empty() && !self.extensions.iter().any(|e| e == ext_lower) {
+    /// Cheap metadata gate (extension / name / path) — no content read. `check_ext` is false when
+    /// matching the *extracted text* of a document (the file's own extension is the container's,
+    /// e.g. `docx`, not the content's), so content rules still apply inside documents.
+    fn matches_meta(
+        &self,
+        name_lower: &str,
+        path_lower: &str,
+        ext_lower: &str,
+        check_ext: bool,
+    ) -> bool {
+        if check_ext
+            && !self.extensions.is_empty()
+            && !self.extensions.iter().any(|e| e == ext_lower)
+        {
             return false;
         }
         if !self.name_any.is_empty() && !self.name_any.iter().any(|n| name_lower.contains(n)) {
@@ -99,8 +110,9 @@ impl ContentRule {
         ext_lower: &str,
         text: Option<&str>,
         text_lower: Option<&str>,
+        check_ext: bool,
     ) -> Option<String> {
-        if !self.matches_meta(name_lower, path_lower, ext_lower) {
+        if !self.matches_meta(name_lower, path_lower, ext_lower, check_ext) {
             return None;
         }
         let mut reasons: Vec<String> = Vec::new();
@@ -346,14 +358,33 @@ impl RuleSet {
             .rsplit_once('.')
             .map(|(_, e)| e.to_string())
             .unwrap_or_default();
-        self.rules
-            .iter()
-            .any(|r| r.wants_content() && r.matches_meta(&name_lower, &path_lower, &ext_lower))
+        self.rules.iter().any(|r| {
+            r.wants_content() && r.matches_meta(&name_lower, &path_lower, &ext_lower, true)
+        })
     }
 
     /// Scan one file's bytes against every rule, returning each rule that fires. Text is decoded at
     /// most once, and only when some candidate rule actually needs content.
     pub fn scan(&self, name: &str, path: &str, bytes: &[u8]) -> Vec<RuleMatch> {
+        self.scan_impl(name, path, bytes, false, true)
+    }
+
+    /// Scan the *extracted text* of a document. Only content/entropy rules run, and the extension
+    /// gate is relaxed (the file's extension is the container's, e.g. `docx`, not the content's) so
+    /// both document-scoped and generic content rules hunt inside documents. Extension-/name-only
+    /// rules are handled by scanning the document's real name separately.
+    pub fn scan_document(&self, name: &str, path: &str, text: &[u8]) -> Vec<RuleMatch> {
+        self.scan_impl(name, path, text, true, false)
+    }
+
+    fn scan_impl(
+        &self,
+        name: &str,
+        path: &str,
+        bytes: &[u8],
+        content_only: bool,
+        check_ext: bool,
+    ) -> Vec<RuleMatch> {
         let name_lower = name.to_ascii_lowercase();
         let path_lower = path.to_ascii_lowercase().replace('\\', "/");
         let ext_lower = name_lower
@@ -361,10 +392,9 @@ impl RuleSet {
             .map(|(_, e)| e.to_string())
             .unwrap_or_default();
 
-        let needs_text = self
-            .rules
-            .iter()
-            .any(|r| r.wants_content() && r.matches_meta(&name_lower, &path_lower, &ext_lower));
+        let needs_text = self.rules.iter().any(|r| {
+            r.wants_content() && r.matches_meta(&name_lower, &path_lower, &ext_lower, check_ext)
+        });
         let text: Option<String> = if needs_text {
             Some(FileCtx { name, path, bytes }.text().into_owned())
         } else {
@@ -374,12 +404,16 @@ impl RuleSet {
 
         let mut out = Vec::new();
         for rule in &self.rules {
+            if content_only && !rule.wants_content() {
+                continue;
+            }
             if let Some(reason) = rule.evaluate(
                 &name_lower,
                 &path_lower,
                 &ext_lower,
                 text.as_deref(),
                 text_lower.as_deref(),
+                check_ext,
             ) {
                 out.push(RuleMatch {
                     rule_id: rule.id.clone(),
@@ -512,13 +546,28 @@ pub mod toml_lite {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .ok_or_else(|| format!("expected a [list], got `{v}`"))?;
+        // Split on commas that are NOT inside a quoted string, so a keyword may itself contain a
+        // comma (e.g. "Smith, John").
         let mut out = Vec::new();
-        for item in inner.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
+        let mut in_str = false;
+        let mut start = 0;
+        let bytes = inner.as_bytes();
+        for i in 0..bytes.len() {
+            match bytes[i] {
+                b'"' => in_str = !in_str,
+                b',' if !in_str => {
+                    let item = inner[start..i].trim();
+                    if !item.is_empty() {
+                        out.push(parse_string(item)?);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
             }
-            out.push(parse_string(item)?);
+        }
+        let last = inner[start..].trim();
+        if !last.is_empty() {
+            out.push(parse_string(last)?);
         }
         Ok(out)
     }
@@ -715,6 +764,42 @@ mod tests {
         let toml = "[[rule]]\nid = \"x\"\ncontent_any = [\"a#b\"]\n";
         let rs = RuleSet::from_toml(toml).unwrap();
         assert_eq!(rs.rules[0].content_any, vec!["a#b"]);
+    }
+
+    #[test]
+    fn scan_document_fires_doc_scoped_and_generic_content_rules() {
+        // A rule scoped to the docx extension must fire on extracted document text (scan_document
+        // relaxes the container extension gate), and so must a generic text-extension rule.
+        let toml =
+            "[[rule]]\nid=\"doc-scoped\"\nextensions=[\"docx\"]\ncontent_any=[\"confidential\"]\n\
+                    [[rule]]\nid=\"env-scoped\"\nextensions=[\"env\"]\ncontent_any=[\"secret\"]\n";
+        let rs = RuleSet::from_toml(toml).unwrap();
+        let text = b"this memo is confidential and holds a secret";
+        let m = rs.scan_document("memo.docx", "\\\\h\\s\\memo.docx", text);
+        assert!(
+            m.iter().any(|m| m.rule_id == "doc-scoped"),
+            "doc-scoped rule must fire: {m:?}"
+        );
+        assert!(
+            m.iter().any(|m| m.rule_id == "env-scoped"),
+            "generic rule must fire: {m:?}"
+        );
+    }
+
+    #[test]
+    fn scan_document_skips_extension_only_rules() {
+        // An extension-only rule (no content) must NOT fire on extracted text — it belongs to the
+        // real-name pass (so a .docx is not mistaken for a .pem).
+        let rs = RuleSet::builtin();
+        let m = rs.scan_document("notes.docx", "notes.docx", b"ordinary words");
+        assert!(m.iter().all(|m| m.rule_id != "private-key-file"));
+    }
+
+    #[test]
+    fn toml_list_allows_comma_inside_quoted_keyword() {
+        let rs = RuleSet::from_toml("[[rule]]\nid=\"x\"\ncontent_any=[\"Smith, John\", \"b\"]\n")
+            .unwrap();
+        assert_eq!(rs.rules[0].content_any, vec!["smith, john", "b"]);
     }
 
     #[test]

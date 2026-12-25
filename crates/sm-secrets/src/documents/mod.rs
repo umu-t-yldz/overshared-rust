@@ -47,6 +47,19 @@ fn ext(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
 }
 
+/// Truncate a string to at most `max` bytes, stepping back to a UTF-8 char boundary so the
+/// truncation never panics (used to bound extracted-text memory).
+pub(crate) fn truncate_on_boundary(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

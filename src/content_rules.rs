@@ -45,10 +45,11 @@ fn scan_one(rs: &RuleSet, f: &FileEntry, max_file: u64) -> Vec<ContentMatch> {
     // For a document, metadata rules match on the real name while content rules run over the
     // EXTRACTED text (scanning the raw binary as text would be noise); otherwise scan the bytes.
     let mut matches = if is_doc {
+        // Metadata / extension-only rules match the document's real name; content & entropy rules
+        // run over the EXTRACTED text with the container extension gate relaxed (scan_document).
         let mut m = rs.scan(name, &f.unc_path, &[]);
         if let Some(text) = sm_secrets::documents::extract_text(name, bytes) {
-            let virtual_name = format!("{name}.txt");
-            m.extend(rs.scan(&virtual_name, &f.unc_path, text.as_bytes()));
+            m.extend(rs.scan_document(name, &f.unc_path, text.as_bytes()));
         }
         m
     } else {

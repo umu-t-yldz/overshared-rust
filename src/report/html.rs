@@ -290,10 +290,10 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     let mut content_rows = String::new();
     for m in &r.content_matches {
         let badge = match m.severity.as_str() {
-            "high" => "high",
-            "medium" => "write",
-            "low" => "read",
-            _ => "enc",
+            "high" => "sev-high",
+            "medium" => "sev-medium",
+            "low" => "sev-low",
+            _ => "sev-info",
         };
         let _ = write!(
             content_rows,
@@ -377,6 +377,10 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
   .badge.read {{ background:#C9A227; }}
   .badge.plain {{ background:#2E7D32; }}
   .badge.enc {{ background:#6B7280; }}
+  .badge.sev-high {{ background:#CE112D; }}
+  .badge.sev-medium {{ background:#E8640C; }}
+  .badge.sev-low {{ background:#C9A227; }}
+  .badge.sev-info {{ background:#6B7280; }}
   td.mono {{ font-family:Consolas,"Courier New",monospace; font-size:12px; word-break:break-all; }}
   .expo {{ display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }}
   .expo-item {{ background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:8px 14px; }}

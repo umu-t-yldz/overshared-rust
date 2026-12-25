@@ -30,8 +30,15 @@ pub fn extract(data: &[u8]) -> Option<String> {
     let mut out = String::new();
     let mut i = 0;
     while let Some(s) = find(data, b"stream", i) {
-        // The object dictionary just before `stream` tells us whether the data is FlateDecode.
-        let dict_start = s.saturating_sub(800);
+        // The object's dictionary is between its `obj` header and `stream`. Anchor the FlateDecode
+        // search to that dictionary (back to the nearest preceding `obj`, bounded) rather than a
+        // fixed window, so a long dictionary is not misread as uncompressed.
+        let window = s.saturating_sub(64 * 1024);
+        let dict_start = data[window..s]
+            .windows(3)
+            .rposition(|w| w == b"obj")
+            .map(|p| window + p)
+            .unwrap_or(window);
         let flate = find(&data[dict_start..s], b"/FlateDecode", 0).is_some();
 
         // Stream data begins after `stream` and its EOL (CR?LF).
@@ -54,6 +61,7 @@ pub fn extract(data: &[u8]) -> Option<String> {
         };
         extract_literals(&decoded, &mut out);
         if out.len() >= MAX_TEXT {
+            super::truncate_on_boundary(&mut out, MAX_TEXT);
             break;
         }
         i = end + "endstream".len();

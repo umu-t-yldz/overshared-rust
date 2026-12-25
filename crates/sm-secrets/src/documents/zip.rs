@@ -89,7 +89,12 @@ pub fn read_entry(b: &[u8], e: &Entry, max_out: usize) -> Result<Vec<u8>, String
         .get(data_off..data_off + comp)
         .ok_or("truncated entry data")?;
     match e.method {
-        0 => Ok(data.to_vec()),
+        0 => {
+            if data.len() > max_out {
+                return Err("stored entry exceeds output cap".into());
+            }
+            Ok(data.to_vec())
+        }
         8 => inflate(data, max_out),
         m => Err(format!("unsupported zip compression method {m}")),
     }
