@@ -74,6 +74,12 @@ pub struct Insights {
     /// listing (web app, database store, backup repository, …), label = role, count = shares.
     /// `Unknown`-classified shares are omitted. See [`crate::fingerprint`].
     pub share_fingerprints: Tally,
+    /// Computers grouped by their source AD domain (multi-domain `--domains-file` runs, M-v2.5),
+    /// label = domain, count = computers. Populated whenever the run is multi-domain — i.e. any
+    /// computer carries a `Some(domain)` tag (even if only one domain yielded computers); a
+    /// single-domain or host-list scan tags every computer `None`, so it stays empty and existing
+    /// output is unchanged.
+    pub domain_rollup: Tally,
 }
 
 /// Classify a finding into a stable, human-readable triage category. HighRisk findings are split
@@ -287,6 +293,22 @@ pub fn compute(r: &ScanResults) -> Insights {
         (role != crate::fingerprint::UNKNOWN).then(|| role.to_string())
     }));
 
+    // Multi-domain rollup: computers per source AD domain. Populated whenever the run is
+    // multi-domain — i.e. at least one computer carries a `Some(domain)` tag — so a `--domains-file`
+    // run in which only one domain yielded computers still shows the breakdown. A single-domain /
+    // host-list run tags every computer `None`, so this stays empty and the report omits the column
+    // entirely — single-domain output is unchanged.
+    let domained: Vec<String> = r
+        .computers
+        .iter()
+        .filter_map(|c| c.domain.clone())
+        .collect();
+    let domain_rollup = if domained.is_empty() {
+        Vec::new()
+    } else {
+        tally_sorted(domained)
+    };
+
     Insights {
         summary: s,
         common_share_names,
@@ -302,6 +324,7 @@ pub fn compute(r: &ScanResults) -> Insights {
         data_exposure,
         host_exposure,
         share_fingerprints,
+        domain_rollup,
     }
 }
 
@@ -781,5 +804,49 @@ mod tests {
         assert_eq!(fp.get("Web application"), Some(&1));
         assert_eq!(fp.get("Database store"), Some(&1));
         assert!(!fp.contains_key(crate::fingerprint::UNKNOWN));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn domain_rollup_populated_on_any_multidomain_run() {
+        let mk = |name: &str, domain: Option<&str>| {
+            let mut c = Computer::new(name);
+            c.domain = domain.map(str::to_string);
+            c
+        };
+        // Two domains, with the same bare host name "FS01" appearing in each.
+        let mut r = ScanResults::default();
+        r.computers = vec![
+            mk("FS01", Some("alpha.local")),
+            mk("FS02", Some("alpha.local")),
+            mk("FS01", Some("beta.local")),
+        ];
+        let roll = compute(&r).domain_rollup;
+        // alpha.local has 2 computers, beta.local 1 -> sorted by count desc then name asc.
+        assert_eq!(
+            roll,
+            vec![
+                ("alpha.local".to_string(), 2),
+                ("beta.local".to_string(), 1),
+            ]
+        );
+
+        // A multi-domain run where only ONE domain yielded tagged computers still shows the
+        // breakdown (the scan is multi-domain; some domains just produced no computers).
+        let mut one_tagged = ScanResults::default();
+        one_tagged.computers = vec![
+            mk("FS01", Some("alpha.local")),
+            mk("FS02", Some("alpha.local")),
+        ];
+        assert_eq!(
+            compute(&one_tagged).domain_rollup,
+            vec![("alpha.local".to_string(), 2)]
+        );
+
+        // A single-domain / host-list scan tags every computer None -> rollup stays empty (so the
+        // report column is omitted and single-domain output is unchanged).
+        let mut untagged = ScanResults::default();
+        untagged.computers = vec![mk("FS01", None), mk("FS02", None)];
+        assert!(compute(&untagged).domain_rollup.is_empty());
     }
 }

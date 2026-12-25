@@ -37,6 +37,30 @@ use std::sync::Mutex;
 struct Entry {
     host: String,
     shares: Vec<Share>,
+    /// Source AD domain, on a multi-domain (`--domains-file`) run. Serde-default + omitted-when-None
+    /// so legacy single-domain checkpoints (host + shares only) still load and round-trip identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+}
+
+/// Composite resume cache key for a `(domain, host)` pair.
+///
+/// * `None` domain → the bare host string, verbatim — identical to the pre-sharding key, so legacy
+///   host-only checkpoint files keep matching a single-domain run.
+/// * `Some(domain)` → the ASCII-lowercased domain and host joined by U+001F (unit separator), so
+///   the same bare host discovered in two domains yields two distinct entries and a scan never
+///   mistakes one domain's host for another's.
+///
+/// ASCII-case-fold only (`to_ascii_lowercase`) — Turkish-locale safe; never Unicode casefold.
+fn key(domain: Option<&str>, host: &str) -> String {
+    match domain {
+        None => host.to_string(),
+        Some(d) => format!(
+            "{}\u{1f}{}",
+            d.to_ascii_lowercase(),
+            host.to_ascii_lowercase()
+        ),
+    }
 }
 
 /// A per-host enumeration checkpoint. Share it by reference across the worker pool; recording is
@@ -69,7 +93,7 @@ impl Checkpoint {
                 }
                 // Tolerate a partially-written / corrupt trailing line from a hard crash.
                 if let Ok(e) = serde_json::from_str::<Entry>(line) {
-                    cache.insert(e.host, e.shares);
+                    cache.insert(key(e.domain.as_deref(), &e.host), e.shares);
                 }
             }
         }
@@ -85,20 +109,34 @@ impl Checkpoint {
         self.cache.len()
     }
 
-    /// Cached shares for `host` if it was enumerated in a previous run (even if it had none).
+    /// Cached shares for `host` (single-domain / legacy lookup) if it was enumerated in a previous
+    /// run (even if it had none). Thin wrapper over [`Self::cached_shares_keyed`] with no domain.
     pub fn cached_shares(&self, host: &str) -> Option<Vec<Share>> {
-        self.cache.get(host).cloned()
+        self.cached_shares_keyed(None, host)
     }
 
-    /// Append a host's enumerated shares to the checkpoint and flush. No-op when disabled.
-    /// Best-effort: a write error is swallowed so a checkpoint-disk problem never aborts a scan.
+    /// Cached shares for a `(domain, host)` pair; `None` domain is the legacy host-only lookup.
+    pub fn cached_shares_keyed(&self, domain: Option<&str>, host: &str) -> Option<Vec<Share>> {
+        self.cache.get(&key(domain, host)).cloned()
+    }
+
+    /// Append a host's enumerated shares to the checkpoint and flush (single-domain / legacy keying).
     pub fn record(&self, host: &str, shares: &[Share]) {
+        self.record_keyed(None, host, shares);
+    }
+
+    /// Append a `(domain, host)` host's enumerated shares to the checkpoint and flush. `None` domain
+    /// writes a legacy host-only record (byte-for-byte identical to the pre-sharding format). No-op
+    /// when disabled. Best-effort: a write error is swallowed so a checkpoint-disk problem never
+    /// aborts a scan.
+    pub fn record_keyed(&self, domain: Option<&str>, host: &str, shares: &[Share]) {
         let Some(m) = &self.writer else {
             return;
         };
         let entry = Entry {
             host: host.to_string(),
             shares: shares.to_vec(),
+            domain: domain.map(str::to_string),
         };
         if let Ok(line) = serde_json::to_string(&entry) {
             if let Ok(mut w) = m.lock() {
@@ -123,6 +161,10 @@ struct CrawlEntry {
     /// File metadata only — `FileEntry::content` is `#[serde(skip)]`, so bytes are never written.
     files: Vec<FileEntry>,
     secrets: Vec<SecretFinding>,
+    /// Source AD domain, on a multi-domain run. Serde-default + omitted-when-None so legacy crawl
+    /// checkpoints still load and round-trip identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
 }
 
 /// A per-host **crawl** checkpoint: records each host's crawled file inventory and the secrets
@@ -158,7 +200,7 @@ impl CrawlCheckpoint {
                 }
                 // Tolerate a partially-written / corrupt trailing line from a hard crash.
                 if let Ok(e) = serde_json::from_str::<CrawlEntry>(line) {
-                    cache.insert(e.host, (e.files, e.secrets));
+                    cache.insert(key(e.domain.as_deref(), &e.host), (e.files, e.secrets));
                 }
             }
         }
@@ -174,15 +216,38 @@ impl CrawlCheckpoint {
         self.cache.len()
     }
 
-    /// Cached `(files, secrets)` for `host` if it was crawled in a previous run.
+    /// Cached `(files, secrets)` for `host` (single-domain / legacy lookup) if it was crawled in a
+    /// previous run. Thin wrapper over [`Self::cached_keyed`] with no domain.
     pub fn cached(&self, host: &str) -> Option<(Vec<FileEntry>, Vec<SecretFinding>)> {
-        self.cache.get(host).cloned()
+        self.cached_keyed(None, host)
     }
 
-    /// Append a host's crawled files + extracted secrets to the checkpoint and flush. No-op when
-    /// disabled. Best-effort: a write error is swallowed so a checkpoint-disk problem never aborts
-    /// a scan.
+    /// Cached `(files, secrets)` for a `(domain, host)` pair; `None` domain is the legacy host-only
+    /// lookup.
+    pub fn cached_keyed(
+        &self,
+        domain: Option<&str>,
+        host: &str,
+    ) -> Option<(Vec<FileEntry>, Vec<SecretFinding>)> {
+        self.cache.get(&key(domain, host)).cloned()
+    }
+
+    /// Append a host's crawled files + extracted secrets to the checkpoint (single-domain / legacy
+    /// keying).
     pub fn record(&self, host: &str, files: &[FileEntry], secrets: &[SecretFinding]) {
+        self.record_keyed(None, host, files, secrets);
+    }
+
+    /// Append a `(domain, host)` host's crawled files + extracted secrets to the checkpoint and
+    /// flush. `None` domain writes a legacy host-only record. No-op when disabled. Best-effort: a
+    /// write error is swallowed so a checkpoint-disk problem never aborts a scan.
+    pub fn record_keyed(
+        &self,
+        domain: Option<&str>,
+        host: &str,
+        files: &[FileEntry],
+        secrets: &[SecretFinding],
+    ) {
         let Some(m) = &self.writer else {
             return;
         };
@@ -190,6 +255,7 @@ impl CrawlCheckpoint {
             host: host.to_string(),
             files: files.to_vec(),
             secrets: secrets.to_vec(),
+            domain: domain.map(str::to_string),
         };
         if let Ok(line) = serde_json::to_string(&entry) {
             if let Ok(mut w) = m.lock() {
@@ -367,6 +433,104 @@ mod tests {
         let c = CrawlCheckpoint::open(&p).unwrap();
         assert_eq!(c.cached_count(), 1);
         assert!(c.cached("FS01").is_some());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn legacy_host_only_record_matches_none_domain_lookup() {
+        let p = tmp("legacy");
+        // A pre-sharding checkpoint line: host + shares, no domain field.
+        std::fs::write(&p, "{\"host\":\"FS01\",\"shares\":[]}\n").unwrap();
+        let c = Checkpoint::open(&p).unwrap();
+        assert_eq!(c.cached_count(), 1);
+        // Both the legacy call and the explicit None-domain keyed call still find it.
+        assert!(c.cached_shares("FS01").is_some());
+        assert!(c.cached_shares_keyed(None, "FS01").is_some());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn none_domain_record_is_byte_for_byte_legacy() {
+        let p = tmp("legacywrite");
+        {
+            let c = Checkpoint::open(&p).unwrap();
+            c.record_keyed(None, "FS01", &[]); // == legacy record("FS01", &[])
+        }
+        let written = std::fs::read_to_string(&p).unwrap();
+        // No `domain` key is emitted for a single-domain record.
+        assert_eq!(written.trim(), "{\"host\":\"FS01\",\"shares\":[]}");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn same_host_in_two_domains_is_distinct() {
+        let p = tmp("twodom");
+        {
+            let c = Checkpoint::open(&p).unwrap();
+            c.record_keyed(Some("alpha.local"), "FS01", &[share("FS01", "a")]);
+            c.record_keyed(
+                Some("beta.local"),
+                "FS01",
+                &[share("FS01", "b"), share("FS01", "c")],
+            );
+        }
+        let c2 = Checkpoint::open(&p).unwrap();
+        // Two distinct entries for the same bare host under two domains.
+        assert_eq!(c2.cached_count(), 2);
+        assert_eq!(
+            c2.cached_shares_keyed(Some("alpha.local"), "FS01")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            c2.cached_shares_keyed(Some("beta.local"), "FS01")
+                .unwrap()
+                .len(),
+            2
+        );
+        // A legacy (None-domain) lookup for the same bare host collides with neither.
+        assert!(c2.cached_shares("FS01").is_none());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn domain_key_is_ascii_case_folded() {
+        let p = tmp("casefold");
+        {
+            let c = Checkpoint::open(&p).unwrap();
+            c.record_keyed(Some("ALPHA.Local"), "FS01", &[share("FS01", "a")]);
+        }
+        let c2 = Checkpoint::open(&p).unwrap();
+        // Recorded with mixed case; found with any ASCII casing of domain and host.
+        assert!(c2
+            .cached_shares_keyed(Some("alpha.local"), "fs01")
+            .is_some());
+        assert!(c2
+            .cached_shares_keyed(Some("Alpha.LOCAL"), "FS01")
+            .is_some());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn crawl_same_host_in_two_domains_is_distinct() {
+        let p = tmp("crawl2dom");
+        {
+            let c = CrawlCheckpoint::open(&p).unwrap();
+            c.record_keyed(
+                Some("alpha.local"),
+                "FS01",
+                &[file_entry("FS01", "s", "a.cfg")],
+                &[],
+            );
+            c.record_keyed(Some("beta.local"), "FS01", &[], &[]);
+        }
+        let c2 = CrawlCheckpoint::open(&p).unwrap();
+        assert_eq!(c2.cached_count(), 2);
+        assert!(c2.cached_keyed(Some("alpha.local"), "FS01").is_some());
+        assert!(c2.cached_keyed(Some("beta.local"), "FS01").is_some());
+        // Legacy host-only lookup does not collide with either domain-keyed entry.
+        assert!(c2.cached("FS01").is_none());
         std::fs::remove_file(&p).ok();
     }
 }
