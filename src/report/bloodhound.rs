@@ -170,21 +170,21 @@ fn trustee_node(id: String, a: &ShareAcl) -> Node {
 /// whole-string match would otherwise collapse to read-only and drop the CanWrite (binary-planting)
 /// edge. Falls back to parsing the permission string only when no mask is available (old
 /// `results.json` baselines).
-fn rights(a: &ShareAcl) -> (bool, bool) {
+pub(crate) fn rights(a: &ShareAcl) -> (bool, bool) {
     match a.access_mask {
         Some(mask) => (mask_grants_read(mask), mask_grants_write(mask)),
         None => rights_from_str(&a.permissions),
     }
 }
 
-fn mask_grants_read(mask: u32) -> bool {
+pub(crate) fn mask_grants_read(mask: u32) -> bool {
     const FILE_READ_DATA: u32 = 0x0000_0001;
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
     mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL) != 0
 }
 
-fn mask_grants_write(mask: u32) -> bool {
+pub(crate) fn mask_grants_write(mask: u32) -> bool {
     const FILE_WRITE_DATA: u32 = 0x0000_0002;
     const FILE_APPEND_DATA: u32 = 0x0000_0004;
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -194,7 +194,7 @@ fn mask_grants_write(mask: u32) -> bool {
 
 /// String fallback when no access mask is present. Recognizes the standard share buckets and the
 /// Windows-native composite forms (`Read/Write`, `Write`, `Write/Execute`, …).
-fn rights_from_str(p: &str) -> (bool, bool) {
+pub(crate) fn rights_from_str(p: &str) -> (bool, bool) {
     let p = p.to_ascii_lowercase();
     if p == "full control" || p == "change" {
         return (true, true);

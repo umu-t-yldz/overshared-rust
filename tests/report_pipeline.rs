@@ -115,6 +115,7 @@ fn write_all_emits_every_modern_output() {
         "findings.csv",
         "secrets.csv",
         "content-matches.csv",
+        "reachability.csv",
         "insights-summary.csv",
         "insights-rollups.csv",
         "results.json",
@@ -152,6 +153,23 @@ fn write_all_emits_every_modern_output() {
         "content rule id rendered"
     );
     assert_eq!(v["content_matches"].as_array().unwrap().len(), 1);
+
+    // Reachability view (M-v2.4): sensitive Finance share reached by the broad Everyone ACE.
+    assert!(html.contains("Reachability ("), "reachability tab present");
+    assert!(
+        html.contains("Broad group") && html.contains("Finance"),
+        "reachability row for the broadly-reached Finance share present"
+    );
+    // reachability.csv has a header line plus at least the one record, tagged as a broad group.
+    let reach = std::fs::read_to_string(dir.join("reachability.csv")).unwrap();
+    assert!(
+        reach.lines().count() >= 2,
+        "reachability.csv header + record"
+    );
+    assert!(
+        reach.contains("broad-group"),
+        "reachability.csv marks the broad-group reach"
+    );
 
     // ShareGraph relationship graph is rendered from the findings.
     assert!(html.contains("Share graph"), "share graph section present");

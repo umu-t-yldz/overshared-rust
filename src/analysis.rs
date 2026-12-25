@@ -94,14 +94,29 @@ fn is_broad_sid(identity: &str) -> bool {
         && (up.ends_with("-513") || up.ends_with("-514") || up.ends_with("-515")))
 }
 
-fn is_excessive_trustee(identity: &str, cfg: &AnalysisConfig) -> bool {
+/// True if a trustee is one of the *built-in* broad/well-known principals: its normalized name is
+/// in [`EXCESSIVE_TRUSTEES`], or either the `identity` string or the resolved `sid` is a broad
+/// well-known SID ([`is_broad_sid`]). This is the single source of truth for "broad" (the
+/// excessive-privilege rules below and the reachability view both route through it).
+///
+/// Note: this considers only the built-in broad set; it deliberately does **not** consult
+/// [`AnalysisConfig::extra_trustees`] (operator-supplied extra names). The reachability view keys
+/// Direct-ACE vs. Broad-group off this helper so its classification is independent of scan
+/// configuration, while [`is_excessive_trustee`] layers `extra_trustees` on top for the findings.
+pub fn is_broad_trustee(identity: &str, sid: Option<&str>) -> bool {
     let norm = normalize_identity(identity);
     EXCESSIVE_TRUSTEES.iter().any(|t| *t == norm)
-        || cfg.extra_trustees.contains(&norm)
         || is_broad_sid(identity)
+        || sid.is_some_and(is_broad_sid)
 }
 
-fn is_excluded_share(name: &str) -> bool {
+fn is_excessive_trustee(identity: &str, cfg: &AnalysisConfig) -> bool {
+    is_broad_trustee(identity, None) || cfg.extra_trustees.contains(&normalize_identity(identity))
+}
+
+/// Share names excluded from excessive-privilege and reachability analysis (SYSVOL, print$, …),
+/// compared case-insensitively against [`EXCLUDED_SHARES`].
+pub fn is_excluded_share(name: &str) -> bool {
     let lname = name.trim().to_lowercase();
     EXCLUDED_SHARES.iter().any(|s| *s == lname)
 }
