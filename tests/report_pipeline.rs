@@ -148,6 +148,33 @@ fn write_all_emits_every_modern_output() {
 }
 
 #[test]
+fn csv_preserves_secret_value_but_sanitizes_identity() {
+    // Regression: formula-sanitization must NOT touch the recovered credential (an operator copies
+    // it verbatim), but MUST defuse a formula-leading identity/share so Excel can't execute it.
+    let dir = unique_dir("csvsan");
+    let mut r = sample_results();
+    // A password that begins with '=' — byte-exact fidelity is required.
+    r.secrets[0].secret = Some("=mc2-Secret!".into());
+    // An ACE trustee that begins with '=' — must be defused.
+    r.shares[0].acls[0].identity = "=cmd|'/c calc'!A1".into();
+    report::write_all(&dir, &r).expect("write_all");
+
+    let secrets = std::fs::read_to_string(dir.join("secrets.csv")).unwrap();
+    assert!(
+        secrets.contains("=mc2-Secret!") && !secrets.contains("'=mc2-Secret!"),
+        "secret value must be byte-exact (no leading quote): {secrets}"
+    );
+
+    let acls = std::fs::read_to_string(dir.join("share-acls.csv")).unwrap();
+    assert!(
+        acls.contains("'=cmd|'/c calc'!A1") || acls.contains("\"'=cmd|'/c calc'!A1\""),
+        "formula-leading identity must be prefixed with a quote: {acls}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn compat_phs_export_emits_legacy_csvs() {
     let dir = unique_dir("phs");
     let r = sample_results();
