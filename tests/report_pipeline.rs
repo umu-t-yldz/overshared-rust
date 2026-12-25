@@ -234,3 +234,62 @@ fn compat_phs_export_emits_legacy_csvs() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn bloodhound_export_carries_sensitivity_signal() {
+    // B2 enrichment: the BloodHound OpenGraph share node + access edge carry the sensitivity /
+    // reachability signal, and the graph never leaks secret material.
+    let dir = unique_dir("bh");
+    let (nodes, edges) =
+        report::write_bloodhound(&dir, &sample_results()).expect("write_bloodhound");
+    assert_eq!(
+        (nodes, edges),
+        (3, 2),
+        "computer + share + trustee nodes; HostsShare + CanRead edges"
+    );
+
+    let raw = std::fs::read_to_string(dir.join("bloodhound.json")).unwrap();
+    // No-secret-values invariant: counts only, never the recovered material.
+    for needle in [
+        "Local*P4ssword!",
+        "gpp-cpassword",
+        "Groups.xml",
+        "server.pfx",
+        "password=",
+    ] {
+        assert!(!raw.contains(needle), "graph must not leak {needle}: {raw}");
+    }
+
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("bloodhound.json parses");
+    let graph = &v["graph"];
+
+    // Share node carries the sensitivity signal (sample finding reason lacks the exposure marker
+    // → dataexposure=false; Finance name → "Office documents" role).
+    let share = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kinds"][0] == "OverSharedShare")
+        .expect("share node");
+    let sp = &share["properties"];
+    assert_eq!(sp["sensitive"], true);
+    assert_eq!(sp["role"], "Office documents");
+    assert_eq!(sp["interestingfiles"], 1);
+    assert_eq!(sp["secretcount"], 1);
+    assert_eq!(sp["contentmatches"], 1);
+    assert_eq!(sp["dataexposure"], false);
+
+    // The CanRead edge from the broad Everyone trustee carries via + sensitive + permission.
+    let edge = graph["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "OverSharedCanRead")
+        .expect("CanRead edge");
+    let ep = &edge["properties"];
+    assert_eq!(ep["via"], "broad-group");
+    assert_eq!(ep["sensitive"], true);
+    assert_eq!(ep["permission"], "Read");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
