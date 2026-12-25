@@ -204,6 +204,8 @@ pub fn discover_computers(
             dns_hostname: dns,
             operating_system: os,
             reachable_445: false,
+            // Tagged by the caller (`gather_smb_one_domain`) on multi-domain runs; left None here.
+            domain: None,
         });
     }
 

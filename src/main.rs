@@ -33,6 +33,9 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Reject invalid flag combinations (e.g. --domains-file mixed with single-target selectors or
+    // the realm-specific Kerberos flags) before doing any work.
+    cli.validate()?;
 
     // Kerberoasting is a distinct mode: enumerate SPN accounts, roast them, write the hashes, done.
     if cli.kerberoast {
@@ -826,34 +829,109 @@ fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Run-wide SMB objects built once and shared by reference across every domain shard (M-v2.5). The
+/// rate limiter and resume checkpoints are global on purpose: sharing them keeps lockout accounting
+/// and resume semantics identical to a single-domain run even when scanning many domains.
+struct SmbShared {
+    enumerator: Box<dyn smb::ShareEnumerator>,
+    /// Kerberos TGT (single-domain only; `--domains-file` forbids the realm-specific Kerberos flags).
+    kerb: Option<smb::pure::KerberosAuth>,
+    /// Credential for the pure-Rust session crawl, or `None` for the OS-UNC / caller-context path.
+    pure_crawl_cred: Option<sm_auth::Credential>,
+    limiter: RateLimiter,
+    checkpoint: resume::Checkpoint,
+    crawl_ckpt: resume::CrawlCheckpoint,
+}
+
+/// Where one shard's target computers come from.
+enum ShardSource<'a> {
+    /// AD discovery against one DC (single- or multi-domain). `domain` / `base_dn` mirror the
+    /// existing [`discovery::ldap::discover_computers`] optionals.
+    Ldap {
+        dc: &'a str,
+        domain: Option<&'a str>,
+        base_dn: Option<&'a str>,
+    },
+    /// An explicit `--target` / `--host-file` host list (no AD discovery).
+    List,
+}
+
+/// Make a discovered host name domain-unique on a multi-domain (`--domains-file`) run, so two
+/// domains that each contain a host with the same bare cn (dNSHostName absent, so `Computer.name`
+/// fell back to the cn) do not collapse into one node — and cross-match each other's shares and
+/// secrets — in the downstream joins (analysis exposure rules, BloodHound node ids, reachability,
+/// insights, graph) that all key on the bare `computer` name.
+///
+/// Rule: a bare NetBIOS/cn name (no `.`) is qualified to its real FQDN in `domain`
+/// (`FS01` + `alpha.local` -> `FS01.alpha.local`), which is both unique across domains and
+/// connectable. A name that already contains a `.` is an FQDN — inherently unique, since an FQDN
+/// embeds its own domain — and is returned unchanged (so a disjoint-namespace FQDN is never
+/// mangled). Only the appended domain is case-folded (ASCII; Turkish-locale safe); the cn keeps its
+/// discovered casing.
+fn qualify_host(name: &str, domain: &str) -> String {
+    if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{}.{}", name, domain.to_ascii_lowercase())
+    }
+}
+
+/// Gather one domain shard: discover (via `source`) -> filter reachable -> enumerate -> crawl,
+/// reusing the run-wide [`SmbShared`] objects. `domain_tag` (the shard's AD domain, or `None` for a
+/// single-domain / host-list run) tags each discovered [`Computer`] and keys the resume checkpoints:
+/// `None` keeps the legacy host-only keying so pre-sharding checkpoint files and output match
+/// byte-for-byte.
 #[allow(clippy::type_complexity)]
-fn gather_smb(
+fn gather_smb_one_domain(
     cli: &Cli,
     pool: &rayon::ThreadPool,
+    source: ShardSource<'_>,
+    domain_tag: Option<&str>,
+    shared: &SmbShared,
 ) -> anyhow::Result<(
     Vec<Computer>,
     Vec<Share>,
     Vec<FileEntry>,
     Vec<SecretFinding>,
 )> {
-    // 1. Build the target computer list.
-    let mut computers: Vec<Computer> = if cli.target.is_some() || cli.host_file.is_some() {
-        discovery::targets_from_list(cli.target.as_deref(), cli.host_file.as_deref())
-            .context("reading target list")?
-    } else if let Some(dc) = cli.dc.as_deref() {
-        discovery::ldap::discover_computers(
+    // 1. Build this shard's target computer list.
+    let mut computers: Vec<Computer> = match source {
+        ShardSource::List => {
+            discovery::targets_from_list(cli.target.as_deref(), cli.host_file.as_deref())
+                .context("reading target list")?
+        }
+        ShardSource::Ldap {
             dc,
-            cli.domain.as_deref(),
-            cli.base_dn.as_deref(),
+            domain,
+            base_dn,
+        } => discovery::ldap::discover_computers(
+            dc,
+            domain,
+            base_dn,
             cli.username.as_deref(),
             cli.password.as_deref(),
             discovery_transport(cli),
         )
-        .context("AD computer discovery")?
-    } else {
-        anyhow::bail!("provide --target / --host-file, --local-path, or --dc with --domain");
+        .with_context(|| match domain_tag {
+            Some(d) => format!("AD computer discovery ({d})"),
+            None => "AD computer discovery".to_string(),
+        })?,
     };
-    info!("discovered {} computer(s)", computers.len());
+    // On a multi-domain run, tag every computer with its source domain so the merged report can
+    // group by domain and the resume checkpoint keys per domain. Single-domain / host-list runs
+    // leave `domain = None`, so their results.json / CSV output and checkpoint files are unchanged.
+    if let Some(tag) = domain_tag {
+        for c in &mut computers {
+            // Qualify the host name to be domain-unique BEFORE reachability/enumeration, so the
+            // enumerator stamps the now-unique name onto every Share/File/Secret and the downstream
+            // joins stay correct with no further changes. See `qualify_host`.
+            c.name = qualify_host(&c.name, tag);
+            c.domain = Some(tag.to_string());
+        }
+        info!("[{tag}] discovered {} computer(s)", computers.len());
+    } else {
+        info!("discovered {} computer(s)", computers.len());
+    }
 
     // 2. Filter to hosts reachable on TCP/445.
     let timeout = Duration::from_millis(cli.timeout_ms);
@@ -871,92 +949,20 @@ fn gather_smb(
         .collect();
     info!("{} host(s) reachable on 445", reachable.len());
 
-    // 3. Enumerate shares + ACLs.
-    let password = load_password(cli)?;
-    // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
-    // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
-    // drives both the enumerate and crawl paths via the pure-Rust backend.
-    let kerb: Option<smb::pure::KerberosAuth> =
-        if cli.kerberos || cli.ticket.is_some() || cli.aes_key.is_some() {
-            Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
-        } else {
-            None
-        };
-    let creds = SmbCredentials {
-        domain: cli.domain.clone(),
-        username: cli.username.clone(),
-        password: password.clone(),
-        nt_hash: cli.nt_hash.clone(),
-        force_pure: cli.pure,
-    };
-    // Decide, from the same routing as the enumerator, whether to crawl over the pure-Rust SMB
-    // session (explicit creds / --pure) or fall back to the OS UNC layer (caller-context backends).
-    // Kerberos crawls over its own ticket path, so it leaves this `None`.
-    let pure_crawl_cred = if kerb.is_some() {
-        None
-    } else {
-        smb::pure_crawl_credential(&creds).context("selecting crawl identity")?
-    };
-    let enumerator: Box<dyn smb::ShareEnumerator> = if let Some(ka) = &kerb {
-        Box::new(smb::pure::PureRustEnumerator::new_kerberos(ka.clone()))
-    } else {
-        smb::make_enumerator(creds).context("selecting SMB backend")?
-    };
-    info!("SMB backend: {}", enumerator.backend_name());
-
-    // Optional connection-rate throttle shared across all workers (0 = unlimited).
-    let limiter = RateLimiter::per_second(cli.rate_limit);
-    if cli.rate_limit > 0.0 {
-        info!(
-            "rate limit: {:.3} new SMB connection(s)/sec",
-            cli.rate_limit
-        );
-    }
-
-    // Optional enumeration checkpoint: skip hosts already enumerated in a previous run and append
-    // each host's shares as it completes, so an interrupted scan can resume cheaply.
-    let checkpoint = match cli.resume.as_deref() {
-        Some(path) => resume::Checkpoint::open(path)
-            .with_context(|| format!("opening resume checkpoint {}", path.display()))?,
-        None => resume::Checkpoint::disabled(),
-    };
-    if checkpoint.cached_count() > 0 {
-        info!(
-            "resume: {} host(s) already enumerated, skipping",
-            checkpoint.cached_count()
-        );
-    }
-
-    // Crawl-phase checkpoint (sibling `<--resume>.crawl` file): per-host crawled files + the
-    // secrets extracted from them, so a resumed scan skips re-crawling a completed host while still
-    // reporting its secrets. Scoped to the pure-Rust crawl path (below).
-    let crawl_ckpt = match cli.resume.as_deref() {
-        Some(path) => {
-            let cp = resume::crawl_path(path);
-            resume::CrawlCheckpoint::open(&cp)
-                .with_context(|| format!("opening crawl resume checkpoint {}", cp.display()))?
-        }
-        None => resume::CrawlCheckpoint::disabled(),
-    };
-    if crawl_ckpt.cached_count() > 0 {
-        info!(
-            "resume: {} host(s) already crawled, skipping crawl + secret extraction",
-            crawl_ckpt.cached_count()
-        );
-    }
-
+    // 3. Enumerate shares + ACLs over the run-wide enumerator / limiter / checkpoint. Checkpoint
+    // calls are keyed by `domain_tag` (None = legacy host-only key).
     let shares: Vec<Share> = pool.install(|| {
         reachable
             .par_iter()
             .flat_map(|c| {
                 // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
-                if let Some(cached) = checkpoint.cached_shares(&c.name) {
+                if let Some(cached) = shared.checkpoint.cached_shares_keyed(domain_tag, &c.name) {
                     return cached;
                 }
-                limiter.acquire();
-                match enumerator.enumerate(&c.name) {
+                shared.limiter.acquire();
+                match shared.enumerator.enumerate(&c.name) {
                     Ok(s) => {
-                        checkpoint.record(&c.name, &s);
+                        shared.checkpoint.record_keyed(domain_tag, &c.name, &s);
                         s
                     }
                     // A failed host is intentionally not recorded, so a resume retries it.
@@ -985,8 +991,8 @@ fn gather_smb(
         }
         let matcher = build_matcher(cli);
 
-        let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = if kerb.is_some()
-            || pure_crawl_cred.is_some()
+        let (files, secrets): (Vec<FileEntry>, Vec<SecretFinding>) = if shared.kerb.is_some()
+            || shared.pure_crawl_cred.is_some()
         {
             // Pure-Rust session (Kerberos ticket, or NTLM credential / pass-the-hash): walk and
             // read each host's shares over the authenticated SMB session (as the remote identity),
@@ -1009,20 +1015,23 @@ fn gather_smb(
                     .par_iter()
                     .map(|(host, names)| {
                         // Crawled in a previous run: reuse stored files + secrets, no connect.
-                        if let Some(cached) = crawl_ckpt.cached(host) {
+                        if let Some(cached) = shared.crawl_ckpt.cached_keyed(domain_tag, host) {
                             return cached;
                         }
-                        limiter.acquire();
-                        let crawled = if let Some(ka) = &kerb {
+                        shared.limiter.acquire();
+                        let crawled = if let Some(ka) = shared.kerb.as_ref() {
                             smb::pure::crawl_host_files_kerberos(host, ka, names, &ccfg, &matcher)
                         } else {
-                            let cred = pure_crawl_cred.as_ref().expect("pure crawl credential");
+                            let cred = shared
+                                .pure_crawl_cred
+                                .as_ref()
+                                .expect("pure crawl credential");
                             smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher)
                         };
                         match crawled {
                             Ok(f) => {
                                 let s = scan_for_secrets(cli, pool, &f);
-                                crawl_ckpt.record(host, &f, &s);
+                                shared.crawl_ckpt.record_keyed(domain_tag, host, &f, &s);
                                 (f, s)
                             }
                             // A failed host is not recorded, so a resume retries it.
@@ -1066,6 +1075,185 @@ fn gather_smb(
     Ok((computers, shares, files, secrets))
 }
 
+#[allow(clippy::type_complexity)]
+fn gather_smb(
+    cli: &Cli,
+    pool: &rayon::ThreadPool,
+) -> anyhow::Result<(
+    Vec<Computer>,
+    Vec<Share>,
+    Vec<FileEntry>,
+    Vec<SecretFinding>,
+)> {
+    // Build the run-wide shared objects ONCE, up front, and reuse them for every domain shard.
+    let password = load_password(cli)?;
+    // Kerberos (`--kerberos`): acquire one TGT up front (a single AS-REQ) and reuse it to mint a
+    // `cifs/<host>` service ticket per target, so no password crosses the SMB wire. When active it
+    // drives both the enumerate and crawl paths via the pure-Rust backend. `--domains-file` forbids
+    // the Kerberos flags (a TGT is realm-specific; validated in `Cli::validate`), so a multi-domain
+    // run always leaves this `None`.
+    let kerb: Option<smb::pure::KerberosAuth> =
+        if cli.kerberos || cli.ticket.is_some() || cli.aes_key.is_some() {
+            Some(build_kerberos_auth(cli, password.as_deref()).context("Kerberos authentication")?)
+        } else {
+            None
+        };
+    // SMB auth identity: the global --username/--password, with --domain as the realm. Under
+    // --domains-file, --domain is forbidden (validated), so this is None and the realm is derived
+    // from the username itself: SmbCredentials::principal() parses a `DOMAIN\user` / `user@REALM`
+    // username and ignores the `domain` field whenever one is present, so no per-domain derivation
+    // of the SMB domain is needed (the v1 multi-domain path uses one credential for all domains).
+    let creds = SmbCredentials {
+        domain: cli.domain.clone(),
+        username: cli.username.clone(),
+        password: password.clone(),
+        nt_hash: cli.nt_hash.clone(),
+        force_pure: cli.pure,
+    };
+    // Decide, from the same routing as the enumerator, whether to crawl over the pure-Rust SMB
+    // session (explicit creds / --pure) or fall back to the OS UNC layer (caller-context backends).
+    // Kerberos crawls over its own ticket path, so it leaves this `None`.
+    let pure_crawl_cred = if kerb.is_some() {
+        None
+    } else {
+        smb::pure_crawl_credential(&creds).context("selecting crawl identity")?
+    };
+    let enumerator: Box<dyn smb::ShareEnumerator> = if let Some(ka) = &kerb {
+        Box::new(smb::pure::PureRustEnumerator::new_kerberos(ka.clone()))
+    } else {
+        smb::make_enumerator(creds).context("selecting SMB backend")?
+    };
+    info!("SMB backend: {}", enumerator.backend_name());
+
+    // Optional connection-rate throttle shared across all workers and all domains (0 = unlimited).
+    let limiter = RateLimiter::per_second(cli.rate_limit);
+    if cli.rate_limit > 0.0 {
+        info!(
+            "rate limit: {:.3} new SMB connection(s)/sec",
+            cli.rate_limit
+        );
+    }
+
+    // Optional enumeration checkpoint: skip hosts already enumerated in a previous run and append
+    // each host's shares as it completes, so an interrupted scan can resume cheaply. Keyed per
+    // domain on a multi-domain run (host-only on single-domain, for legacy compatibility).
+    let checkpoint = match cli.resume.as_deref() {
+        Some(path) => resume::Checkpoint::open(path)
+            .with_context(|| format!("opening resume checkpoint {}", path.display()))?,
+        None => resume::Checkpoint::disabled(),
+    };
+    if checkpoint.cached_count() > 0 {
+        info!(
+            "resume: {} host(s) already enumerated, skipping",
+            checkpoint.cached_count()
+        );
+    }
+
+    // Crawl-phase checkpoint (sibling `<--resume>.crawl` file): per-host crawled files + the
+    // secrets extracted from them, so a resumed scan skips re-crawling a completed host while still
+    // reporting its secrets. Scoped to the pure-Rust crawl path.
+    let crawl_ckpt = match cli.resume.as_deref() {
+        Some(path) => {
+            let cp = resume::crawl_path(path);
+            resume::CrawlCheckpoint::open(&cp)
+                .with_context(|| format!("opening crawl resume checkpoint {}", cp.display()))?
+        }
+        None => resume::CrawlCheckpoint::disabled(),
+    };
+    if crawl_ckpt.cached_count() > 0 {
+        info!(
+            "resume: {} host(s) already crawled, skipping crawl + secret extraction",
+            crawl_ckpt.cached_count()
+        );
+    }
+
+    // Auth-ordering note: the shared credential / Kerberos TGT and enumerator above are built ONCE,
+    // up front — before any per-domain discovery — and reused for every shard. The pre-sharding
+    // single-domain path ran discovery first; building the one shared TGT/credential ahead of all
+    // shards is intentional (not lazy per shard) and does not change single-domain behavior.
+    let shared = SmbShared {
+        enumerator,
+        kerb,
+        pure_crawl_cred,
+        limiter,
+        checkpoint,
+        crawl_ckpt,
+    };
+
+    // Run each domain shard SEQUENTIALLY with per-domain error isolation, then concatenate the
+    // results into one merged run. Sequential on purpose: the RateLimiter is global/shared so
+    // concurrent domains would serialize on it anyway; the inner par_iter already saturates the
+    // pool; and sequential keeps lockout accounting identical to a single-domain run — the smallest
+    // change that scales to many domains.
+    let mut all_computers = Vec::new();
+    let mut all_shares = Vec::new();
+    let mut all_files = Vec::new();
+    let mut all_secrets = Vec::new();
+
+    if let Some(df) = cli.domains_file.as_deref() {
+        // Multi-domain: one shard per `domain[,dc[,base_dn]]` entry, each tagged with its domain.
+        let specs = discovery::domains_from_file(df)
+            .with_context(|| format!("reading --domains-file {}", df.display()))?;
+        if specs.is_empty() {
+            anyhow::bail!("--domains-file {} contained no domains", df.display());
+        }
+        info!("multi-domain scan: {} domain(s)", specs.len());
+        let mut succeeded = 0usize;
+        for spec in &specs {
+            let source = ShardSource::Ldap {
+                dc: &spec.dc,
+                domain: Some(spec.domain.as_str()),
+                base_dn: spec.base_dn.as_deref(),
+            };
+            match gather_smb_one_domain(cli, pool, source, Some(&spec.domain), &shared) {
+                Ok((c, s, f, sec)) => {
+                    succeeded += 1;
+                    all_computers.extend(c);
+                    all_shares.extend(s);
+                    all_files.extend(f);
+                    all_secrets.extend(sec);
+                }
+                // Per-domain isolation: one domain's failure (bad DC, bind error, …) is logged and
+                // the scan moves on to the next domain rather than aborting the whole run.
+                Err(e) => warn!("domain {}: {e:#}", spec.domain),
+            }
+        }
+        // ...but if EVERY domain errored, don't silently write an empty report with exit 0 — fail
+        // the whole run so the tool exits non-zero (a single-domain run's lone error already
+        // propagates today; this restores the same contract for the multi-domain path).
+        if succeeded == 0 {
+            anyhow::bail!("all {} domain(s) failed; see warnings above", specs.len());
+        }
+    } else if cli.target.is_some() || cli.host_file.is_some() {
+        // Host list (no AD discovery). Precedence matches the pre-sharding code: a list wins over
+        // --dc. `domain_tag = None` -> computers untagged, checkpoints keyed by host only (legacy).
+        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, ShardSource::List, None, &shared)?;
+        all_computers.extend(c);
+        all_shares.extend(s);
+        all_files.extend(f);
+        all_secrets.extend(sec);
+    } else if let Some(dc) = cli.dc.as_deref() {
+        // Single AD domain. `domain_tag = None` so legacy checkpoint files match and results.json /
+        // CSV output is byte-for-byte unchanged.
+        let source = ShardSource::Ldap {
+            dc,
+            domain: cli.domain.as_deref(),
+            base_dn: cli.base_dn.as_deref(),
+        };
+        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, source, None, &shared)?;
+        all_computers.extend(c);
+        all_shares.extend(s);
+        all_files.extend(f);
+        all_secrets.extend(sec);
+    } else {
+        anyhow::bail!(
+            "provide --target / --host-file, --local-path, --dc with --domain, or --domains-file"
+        );
+    }
+
+    Ok((all_computers, all_shares, all_files, all_secrets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,5 +1283,105 @@ mod tests {
         assert!(parse_aes_key("abc").is_err());
         // Non-hex characters.
         assert!(parse_aes_key(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn qualify_host_makes_bare_names_domain_unique() {
+        // Bare cn -> cn.<domain>, with ONLY the domain case-folded (the cn keeps its casing).
+        assert_eq!(qualify_host("FS01", "ALPHA.Local"), "FS01.alpha.local");
+        assert_eq!(qualify_host("fs01", "beta.local"), "fs01.beta.local");
+        // Already an FQDN (contains '.') -> returned unchanged, so a disjoint-namespace FQDN is
+        // never mangled (no second domain appended, no case change).
+        assert_eq!(
+            qualify_host("web.corp.example", "alpha.local"),
+            "web.corp.example"
+        );
+        assert_eq!(
+            qualify_host("FS01.alpha.local", "alpha.local"),
+            "FS01.alpha.local"
+        );
+        // The same bare cn in two domains qualifies to two distinct, connectable FQDNs.
+        assert_ne!(
+            qualify_host("FS01", "alpha.local"),
+            qualify_host("FS01", "beta.local"),
+        );
+    }
+
+    /// Multi-domain merge: two shards that each discover the SAME bare host "FS01" are qualified
+    /// per domain (exactly as `gather_smb_one_domain` does) to distinct FQDNs, then concatenated as
+    /// `gather_smb` merges them — both hosts are retained with distinct names, their shares key on
+    /// those distinct names (no conflation), and insights roll up to 2 domains.
+    #[test]
+    fn multidomain_shards_merge_without_conflation() {
+        type Shard = (
+            Vec<Computer>,
+            Vec<Share>,
+            Vec<FileEntry>,
+            Vec<SecretFinding>,
+        );
+        // Mirror gather_smb_one_domain's per-domain qualification + tagging.
+        let computer = |name: &str, domain: &str| {
+            let mut c = Computer::new(qualify_host(name, domain));
+            c.domain = Some(domain.to_string());
+            c.reachable_445 = true;
+            c
+        };
+        // The enumerator stamps the (now-qualified) host name onto each Share.
+        let share = |host: &str, domain: &str, name: &str| Share {
+            computer: qualify_host(host, domain),
+            name: name.into(),
+            path: None,
+            remark: None,
+            acls: vec![],
+        };
+        // "FS01" appears in both domains — qualification must make them distinct, not collapse them.
+        let shard_a: Shard = (
+            vec![computer("FS01", "alpha.local")],
+            vec![share("FS01", "alpha.local", "data")],
+            vec![],
+            vec![],
+        );
+        let shard_b: Shard = (
+            vec![computer("FS01", "beta.local")],
+            vec![share("FS01", "beta.local", "pub")],
+            vec![],
+            vec![],
+        );
+
+        // Concatenate exactly as gather_smb does across shards.
+        let (mut c, mut s, mut f, mut sec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (sc, ss, sf, ssec) in [shard_a, shard_b] {
+            c.extend(sc);
+            s.extend(ss);
+            f.extend(sf);
+            sec.extend(ssec);
+        }
+        assert_eq!(c.len(), 2, "both FS01 computers retained");
+        // Qualified to distinct FQDNs, so the two hosts do not conflate.
+        let names: std::collections::HashSet<_> = c.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["FS01.alpha.local", "FS01.beta.local"]
+                .into_iter()
+                .collect(),
+            "bare FS01 qualified to two distinct FQDNs"
+        );
+        // Each share now keys on its domain-unique host, so shares/secrets cannot cross-match.
+        let share_hosts: std::collections::HashSet<_> =
+            s.iter().map(|x| x.computer.as_str()).collect();
+        assert_eq!(share_hosts.len(), 2, "shares reference distinct hosts");
+        let domains: std::collections::HashSet<_> =
+            c.iter().filter_map(|x| x.domain.as_deref()).collect();
+        assert_eq!(domains.len(), 2, "computers tagged per domain");
+
+        let results = ScanResults {
+            computers: c,
+            shares: s,
+            files: f,
+            secrets: sec,
+            ..Default::default()
+        };
+        let ins = insights::compute(&results);
+        assert_eq!(ins.domain_rollup.len(), 2, "two domains in the rollup");
     }
 }

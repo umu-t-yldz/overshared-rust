@@ -120,6 +120,15 @@ pub struct Cli {
     #[arg(long)]
     pub host_file: Option<PathBuf>,
 
+    /// Scan multiple AD domains in one invocation ("domain sharding", M-v2.5). The file lists one
+    /// `domain[,dc[,base_dn]]` per line (`#` comments and blank lines ignored); each domain is
+    /// discovered and scanned with the existing per-domain pipeline and merged into one report.
+    /// Mutually exclusive with --target/--host-file/--local-path/--domain/--dc/--base-dn and with
+    /// the realm-specific Kerberos flags (--kerberos/--ticket/--aes-key). v1 limitation: one
+    /// --username/--password credential is used for every domain.
+    #[arg(long, value_name = "FILE")]
+    pub domains_file: Option<PathBuf>,
+
     /// Output directory for CSV files and the HTML report.
     #[arg(long, short = 'o', default_value = "overshared-output")]
     pub output: PathBuf,
@@ -227,4 +236,61 @@ pub struct Cli {
     /// output directory and prints a one-line summary. A missing baseline is skipped (not an error).
     #[arg(long, value_name = "PATH")]
     pub diff: Option<PathBuf>,
+}
+
+impl Cli {
+    /// Validate `--domains-file` mutual-exclusions (multi-domain sharding, M-v2.5). It supplies each
+    /// domain/DC/base-DN itself, so it cannot be combined with the single-target/-domain selectors;
+    /// and because a Kerberos TGT is realm-specific, the v1 multi-domain path forbids the Kerberos
+    /// flags (it authenticates with the global NTLM/password credential). Every other global flag
+    /// (`--username`/`--password`/`--nt-hash`, LDAP transport, `--threads`, `--rate-limit`,
+    /// `--output`, crawl/secret/rule flags, `--resume`, `--diff`, `--bloodhound`, `--fail-on`)
+    /// applies across all domains. A no-op unless `--domains-file` is set.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.domains_file.is_none() {
+            return Ok(());
+        }
+        let mut selectors = Vec::new();
+        if self.target.is_some() {
+            selectors.push("--target");
+        }
+        if self.host_file.is_some() {
+            selectors.push("--host-file");
+        }
+        if self.local_path.is_some() {
+            selectors.push("--local-path");
+        }
+        if self.domain.is_some() {
+            selectors.push("--domain");
+        }
+        if self.dc.is_some() {
+            selectors.push("--dc");
+        }
+        if self.base_dn.is_some() {
+            selectors.push("--base-dn");
+        }
+        if !selectors.is_empty() {
+            anyhow::bail!(
+                "--domains-file cannot be combined with {} (the domains file supplies each domain, DC and base DN)",
+                selectors.join(", ")
+            );
+        }
+        let mut kerb = Vec::new();
+        if self.kerberos {
+            kerb.push("--kerberos");
+        }
+        if self.ticket.is_some() {
+            kerb.push("--ticket");
+        }
+        if self.aes_key.is_some() {
+            kerb.push("--aes-key");
+        }
+        if !kerb.is_empty() {
+            anyhow::bail!(
+                "--domains-file cannot be combined with {} (a Kerberos TGT is realm-specific; v1 multi-domain uses NTLM/password auth for all domains)",
+                kerb.join(", ")
+            );
+        }
+        Ok(())
+    }
 }

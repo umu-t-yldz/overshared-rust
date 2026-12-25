@@ -44,7 +44,8 @@ fn tally_table(title: &str, t: &Tally) -> String {
 /// Build the whole Insights section (returns empty string if there is nothing to show).
 fn render_insights(i: &Insights) -> String {
     let cols = format!(
-        "{}{}{}{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+        tally_table("Computers by domain", &i.domain_rollup),
         tally_table("Risk categories", &i.risk_categories),
         tally_table("Hosts by exposed shares", &i.host_exposure),
         tally_table("Data exposed (readable shares)", &i.data_exposure),

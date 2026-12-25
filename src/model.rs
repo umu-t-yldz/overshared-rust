@@ -11,6 +11,11 @@ pub struct Computer {
     pub operating_system: Option<String>,
     /// Whether TCP/445 was found reachable during the port-filter stage.
     pub reachable_445: bool,
+    /// AD domain this computer was discovered from, on a multi-domain (`--domains-file`) run. `None`
+    /// for single-domain and host-list scans. Optional + omitted-when-absent so older `results.json`
+    /// baselines still deserialize and single-domain output stays byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 impl Computer {
@@ -20,6 +25,7 @@ impl Computer {
             dns_hostname: None,
             operating_system: None,
             reachable_445: false,
+            domain: None,
         }
     }
 }
