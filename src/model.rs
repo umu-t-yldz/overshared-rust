@@ -52,6 +52,18 @@ pub struct ShareAcl {
     /// Human-readable permission string, e.g. `Read`, `Change`, `Full`.
     pub permissions: String,
     pub access_type: AccessType,
+    /// Raw trustee SID (`S-1-5-...`) when the backend resolved one (pure-Rust path). Lets the
+    /// BloodHound export key a trustee by SID so the edge merges with an existing AD principal
+    /// node. `None` on backends that surface only a display name. Optional + omitted-when-absent
+    /// so older `results.json` baselines still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// Raw access mask of the ACE, when the backend exposes it. `permissions` is a lossy
+    /// human-readable bucket of this (e.g. `Custom` / `Read/Write`); the mask lets consumers such as
+    /// the BloodHound export classify read vs. write capability precisely. Optional +
+    /// omitted-when-absent so older `results.json` baselines still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mask: Option<u32>,
 }
 
 /// An SMB share together with the ACLs collected for it.

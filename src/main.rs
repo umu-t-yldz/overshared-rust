@@ -168,6 +168,17 @@ fn main() -> anyhow::Result<()> {
         Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
     }
 
+    // Optional BloodHound CE OpenGraph export of the share edges (roadmap B1).
+    if cli.bloodhound {
+        match report::write_bloodhound(&cli.output, &results) {
+            Ok((n, e)) => info!(
+                "wrote BloodHound OpenGraph ({n} node(s), {e} edge(s)) to {}",
+                cli.output.join("bloodhound.json").display()
+            ),
+            Err(e) => warn!("writing BloodHound export failed: {e:#}"),
+        }
+    }
+
     // Share-exposure posture score + executive summary (roadmap D1). The score trend is the delta
     // against the diff baseline when one was supplied.
     let posture = posture::score(&insights);

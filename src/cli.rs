@@ -195,6 +195,13 @@ pub struct Cli {
     #[arg(long, value_name = "SID")]
     pub dpapi_sid: Option<String>,
 
+    /// Also emit a BloodHound CE OpenGraph JSON (`bloodhound.json`) of the share edges —
+    /// Computer→Share (hosts) and Trustee→Share (CanRead/CanWrite) — for ingest into BloodHound.
+    /// Trustees are keyed by SID (pure-Rust backend) so they align with existing AD principal
+    /// nodes. Share-assessment data only; no SharpHound-style AD collection.
+    #[arg(long, default_value_t = false)]
+    pub bloodhound: bool,
+
     /// Diff this scan against a previous run to surface share-exposure drift: new/removed shares,
     /// ACE changes, and newly-exposed or remediated findings/secrets. Give a prior run's
     /// `results.json` or its output directory. Writes `scan-diff.json` + `scan-diff.csv` into the
