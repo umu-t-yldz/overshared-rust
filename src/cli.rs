@@ -121,11 +121,16 @@ pub struct Cli {
     pub host_file: Option<PathBuf>,
 
     /// Scan multiple AD domains in one invocation ("domain sharding", M-v2.5). The file lists one
-    /// `domain[,dc[,base_dn]]` per line (`#` comments and blank lines ignored); each domain is
-    /// discovered and scanned with the existing per-domain pipeline and merged into one report.
-    /// Mutually exclusive with --target/--host-file/--local-path/--domain/--dc/--base-dn and with
-    /// the realm-specific Kerberos flags (--kerberos/--ticket/--aes-key). v1 limitation: one
-    /// --username/--password credential is used for every domain.
+    /// `domain[,dc[,base_dn[,username[,password_file]]]]` per line (`#` comments and blank lines
+    /// ignored); each domain is discovered and scanned with the existing per-domain pipeline and
+    /// merged into one report. The optional per-domain `username`/`password_file` fields exist only
+    /// when the base DN is written QUOTED (`"DC=corp,DC=local"`, or `""` for none) — an unquoted base
+    /// DN keeps the legacy whole-remainder meaning. `password_file` is a PATH to a file whose first
+    /// line is the password (never an inline password); like `--password-file`, restrict its
+    /// permissions, as it is the only plaintext at rest. A domain that omits either field falls back
+    /// to the global `--username`/`--password`(`--password-file`). Mutually exclusive with
+    /// --target/--host-file/--local-path/--domain/--dc/--base-dn and with the realm-specific Kerberos
+    /// flags (--kerberos/--ticket/--aes-key).
     #[arg(long, value_name = "FILE")]
     pub domains_file: Option<PathBuf>,
 
@@ -243,11 +248,13 @@ pub struct Cli {
 impl Cli {
     /// Validate `--domains-file` mutual-exclusions (multi-domain sharding, M-v2.5). It supplies each
     /// domain/DC/base-DN itself, so it cannot be combined with the single-target/-domain selectors;
-    /// and because a Kerberos TGT is realm-specific, the v1 multi-domain path forbids the Kerberos
-    /// flags (it authenticates with the global NTLM/password credential). Every other global flag
+    /// and because a Kerberos TGT is realm-specific, the multi-domain path forbids the Kerberos flags
+    /// (it authenticates with NTLM/password credentials). Every other global flag
     /// (`--username`/`--password`/`--nt-hash`, LDAP transport, `--threads`, `--rate-limit`,
     /// `--output`, crawl/secret/rule flags, `--resume`, `--diff`, `--bloodhound`, `--fail-on`)
-    /// applies across all domains. A no-op unless `--domains-file` is set.
+    /// applies across all domains — the global `--username`/`--password` are used for every domain
+    /// unless a domain supplies its own credentials in the file. A no-op unless `--domains-file` is
+    /// set.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.domains_file.is_none() {
             return Ok(());
