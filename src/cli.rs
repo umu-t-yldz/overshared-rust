@@ -148,6 +148,17 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub no_secrets: bool,
 
+    /// Load additional content-hunting rules from this TOML file, merged with the built-in ruleset
+    /// (M-v2.2). Each `[[rule]]` has an `id`, `severity` (high/medium/low/info), and any of
+    /// `extensions`/`name_any`/`path_any`/`content_any`/`content_all`/`min_entropy`. Matches are
+    /// written to `content-matches.csv`.
+    #[arg(long, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
+
+    /// Disable the content-rule engine (built-in + `--rules`); only the typed secret parsers run.
+    #[arg(long, default_value_t = false)]
+    pub no_content_rules: bool,
+
     /// Also crawl the admin/default shares (C$, ADMIN$) — only useful with admin credentials,
     /// and walks the whole OS drive, so it is off by default. IPC$ is still never crawled.
     #[arg(long, default_value_t = false)]
@@ -202,4 +213,18 @@ pub struct Cli {
     /// domain you control.
     #[arg(long, default_value_t = false)]
     pub dpapi_backupkey: bool,
+
+    /// Also emit a BloodHound CE OpenGraph JSON (`bloodhound.json`) of the share edges —
+    /// Computer→Share (hosts) and Trustee→Share (CanRead/CanWrite) — for ingest into BloodHound.
+    /// Trustees are keyed by SID (pure-Rust backend) so they align with existing AD principal
+    /// nodes. Share-assessment data only; no SharpHound-style AD collection.
+    #[arg(long, default_value_t = false)]
+    pub bloodhound: bool,
+
+    /// Diff this scan against a previous run to surface share-exposure drift: new/removed shares,
+    /// ACE changes, and newly-exposed or remediated findings/secrets. Give a prior run's
+    /// `results.json` or its output directory. Writes `scan-diff.json` + `scan-diff.csv` into the
+    /// output directory and prints a one-line summary. A missing baseline is skipped (not an error).
+    #[arg(long, value_name = "PATH")]
+    pub diff: Option<PathBuf>,
 }

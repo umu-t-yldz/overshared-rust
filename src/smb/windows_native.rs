@@ -135,6 +135,8 @@ unsafe fn parse_dacl(
 
     // A NULL DACL (present but no pointer) grants everyone full access.
     if present != 0 && pdacl.is_null() {
+        // NULL DACL == everyone full access; the equivalent share "Full Control" mask.
+        const FULL: u32 = 0x001F_01FF;
         acls.push(mk_acl(
             computer,
             share,
@@ -142,6 +144,7 @@ unsafe fn parse_dacl(
             "Everyone",
             "Full Control",
             AccessType::Allow,
+            FULL,
         ));
         return acls;
     }
@@ -198,12 +201,14 @@ unsafe fn parse_dacl(
             &identity,
             &permissions,
             access_type,
+            mask,
         ));
     }
 
     acls
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mk_acl(
     computer: &str,
     share: &str,
@@ -211,6 +216,7 @@ fn mk_acl(
     identity: &str,
     permissions: &str,
     access_type: AccessType,
+    mask: u32,
 ) -> ShareAcl {
     ShareAcl {
         computer: computer.to_string(),
@@ -220,6 +226,10 @@ fn mk_acl(
         identity: identity.to_string(),
         permissions: permissions.to_string(),
         access_type,
+        // The Windows-native backend resolves SIDs to display names and does not surface the raw
+        // SID here; the BloodHound export falls back to a name-keyed trustee node for these.
+        sid: None,
+        access_mask: Some(mask),
     }
 }
 

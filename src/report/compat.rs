@@ -268,6 +268,8 @@ mod tests {
                 identity: "Everyone".into(),
                 permissions: "Full Control".into(),
                 access_type: AccessType::Allow,
+                sid: None,
+                access_mask: None,
             }],
         });
         r.files.push(FileEntry {

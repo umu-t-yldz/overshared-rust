@@ -20,6 +20,8 @@ fn acl(computer: &str, share: &str, identity: &str, perms: &str) -> ShareAcl {
         identity: identity.into(),
         permissions: perms.into(),
         access_type: AccessType::Allow,
+        sid: None,
+        access_mask: None,
     }
 }
 
@@ -181,12 +183,14 @@ fn main() {
         files,
         findings,
         secrets,
+        content_matches: Vec::new(),
         started: "2026-12-07 09:00:00".into(),
         finished: "2026-12-07 09:00:12".into(),
     };
 
     let dir = std::path::Path::new(&out);
-    report::write_all(dir, &results).expect("write report");
+    let insights = overshared::insights::compute(&results);
+    report::write_all(dir, &results, &insights).expect("write report");
     println!(
         "wrote sample dashboard to {}",
         dir.join("OverSharedReport.html").display()

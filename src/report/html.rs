@@ -160,8 +160,31 @@ fn body_or_empty(rows: String, cols: usize) -> String {
     }
 }
 
-pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
-    let ins = crate::insights::compute(r);
+/// Render the share-exposure posture banner (score + grade + top drivers) for the top of the
+/// report. See [`crate::posture`].
+fn render_posture(ps: &crate::posture::PostureScore, ins: &Insights) -> String {
+    let head = esc(&crate::posture::headline(ps, ins));
+    let drivers = if ps.drivers.is_empty() {
+        "No excessive-exposure findings.".to_string()
+    } else {
+        ps.drivers
+            .iter()
+            .map(|d| format!("{} (+{})", esc(&d.category), d.points))
+            .collect::<Vec<_>>()
+            .join(" &middot; ")
+    };
+    format!(
+        "<div class=\"posture\"><div class=\"grade grade-{g}\">{g}</div>\
+         <div class=\"pbody\">\
+         <div class=\"pscore\">Share-exposure score: {score}/100 &middot; Grade {g}</div>\
+         <div class=\"phead\">{head}</div>\
+         <div class=\"pdrivers\">{drivers}</div></div></div>",
+        g = ps.grade,
+        score = ps.score,
+    )
+}
+
+pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Result<()> {
     let s = &ins.summary;
 
     // --- Findings table (most severe first: High > Write > Read) ---
@@ -263,14 +286,34 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
         );
     }
 
+    // --- Content-rule matches table ---
+    let mut content_rows = String::new();
+    for m in &r.content_matches {
+        let badge = match m.severity.as_str() {
+            "high" => "sev-high",
+            "medium" => "sev-medium",
+            "low" => "sev-low",
+            _ => "sev-info",
+        };
+        let _ = write!(
+            content_rows,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td><td>{}</td></tr>",
+            esc(&m.computer), esc(&m.share_name), esc(&m.relative_path), esc(&m.rule_id),
+            badge, esc(&m.severity), esc(&m.reason),
+        );
+    }
+
     let findings_rows = body_or_empty(findings_rows, 6);
     let acl_rows = body_or_empty(acl_rows, 7);
     let file_rows = body_or_empty(file_rows, 5);
     let secret_rows = body_or_empty(secret_rows, 7);
+    let content_rows = body_or_empty(content_rows, 6);
+    let n_content = r.content_matches.len();
     let computer_rows = body_or_empty(computer_rows, 4);
-    let insights_block = render_insights(&ins);
+    let posture_block = render_posture(&crate::posture::score(ins), ins);
+    let insights_block = render_insights(ins);
     let exposure_block = render_exposure(&r.findings);
-    let remediation_block = render_remediation(&ins);
+    let remediation_block = render_remediation(ins);
     let graph_block = super::graph::render_sharegraph(&r.findings);
     let domain = esc(r.domain.as_deref().unwrap_or("(host list)"));
 
@@ -296,6 +339,17 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
   .card.write .n {{ color:#E8640C; }}
   .card.read .n {{ color:#C9A227; }}
   .card.secrets .n {{ color:#2E7D32; }}
+  .posture {{ display:flex; align-items:center; gap:20px; background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:16px 22px; margin-bottom:22px; border-left:6px solid #F56A00; }}
+  .posture .grade {{ font-size:38px; font-weight:800; width:62px; height:62px; display:flex; align-items:center; justify-content:center; border-radius:10px; color:#fff; flex:0 0 auto; }}
+  .posture .pbody {{ flex:1; }}
+  .posture .pscore {{ font-size:15px; font-weight:700; color:#07142A; }}
+  .posture .phead {{ font-size:13px; color:#444; margin:4px 0 6px; }}
+  .posture .pdrivers {{ font-size:12px; color:#666; }}
+  .grade-A {{ background:#2E7D32; }}
+  .grade-B {{ background:#6AA84F; }}
+  .grade-C {{ background:#C9A227; }}
+  .grade-D {{ background:#E8640C; }}
+  .grade-F {{ background:#CE112D; }}
   h2 {{ color:#07142A; font-size:16px; margin:4px 0 10px; }}
   .ins-grid {{ display:flex; gap:14px; flex-wrap:wrap; margin-bottom:8px; }}
   .ins-col {{ background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:12px 16px; flex:1; min-width:260px; }}
@@ -323,6 +377,10 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
   .badge.read {{ background:#C9A227; }}
   .badge.plain {{ background:#2E7D32; }}
   .badge.enc {{ background:#6B7280; }}
+  .badge.sev-high {{ background:#CE112D; }}
+  .badge.sev-medium {{ background:#E8640C; }}
+  .badge.sev-low {{ background:#C9A227; }}
+  .badge.sev-info {{ background:#6B7280; }}
   td.mono {{ font-family:Consolas,"Courier New",monospace; font-size:12px; word-break:break-all; }}
   .expo {{ display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }}
   .expo-item {{ background:#fff; border:1px solid #e2e6ea; border-radius:8px; padding:8px 14px; }}
@@ -349,10 +407,12 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
 </head>
 <body>
 <div class="topbar">
-  <span class="mark">SHARE<span class="accent">MAPPER</span></span>
+  <span class="mark">over<span class="accent">Shared</span></span>
   <span class="domain">{domain}</span>
 </div>
 <div class="wrap">
+  {posture_block}
+
   <div class="cards">
     <div class="card"><div class="n">{c_total}</div><div class="l">Computers</div></div>
     <div class="card"><div class="n">{c_reach}</div><div class="l">445 Open</div></div>
@@ -379,6 +439,7 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
     <button class="tabbtn" id="btn-acls" onclick="smTab('acls')">Shares &amp; ACLs</button>
     <button class="tabbtn" id="btn-files" onclick="smTab('files')">Interesting Files ({n_int})</button>
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
+    <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
     <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>
   </div>
 
@@ -404,6 +465,12 @@ pub fn write_report(path: &Path, r: &ScanResults) -> anyhow::Result<()> {
     <input class="search" id="f-secrets" onkeyup="smFilter('secrets')" placeholder="Filter secrets...">
     <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>File</th><th>Kind</th><th>Username</th><th>Secret</th><th>Status</th></tr></thead>
     <tbody>{secret_rows}</tbody></table>
+  </div>
+
+  <div class="tabsec" id="tab-content">
+    <input class="search" id="f-content" onkeyup="smFilter('content')" placeholder="Filter content-rule matches...">
+    <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>File</th><th>Rule</th><th>Severity</th><th>Reason</th></tr></thead>
+    <tbody>{content_rows}</tbody></table>
   </div>
 
   <div class="tabsec" id="tab-computers">
@@ -460,6 +527,7 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         data_exposed_h = esc(&crate::insights::human_bytes(s.bytes_exposed)),
         n_exposed = s.files_exposed,
         n_find = s.findings_total,
+        posture_block = posture_block,
         insights_block = insights_block,
         graph_block = graph_block,
         exposure_block = exposure_block,
@@ -468,6 +536,8 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         acl_rows = acl_rows,
         file_rows = file_rows,
         secret_rows = secret_rows,
+        content_rows = content_rows,
+        n_content = n_content,
         computer_rows = computer_rows,
         started = esc(&r.started),
         finished = esc(&r.finished),

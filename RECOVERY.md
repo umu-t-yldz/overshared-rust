@@ -5,6 +5,37 @@ from DC promotion, or a lost session), read this file top to bottom before doing
 the single source of truth for *where the project is right now* and *what to do next*. Update it
 whenever state changes materially.
 
+## LATEST (2026-12-25) — read this first
+
+- **Project renamed `ShareMapper` → `overShared`.** Rust code, the binary (`overshared.exe`), the
+  GitHub repo (`umu-t-yldz/overshared-rust`), the `v1.0.0` release, this repo's docs, the memory
+  files, AND the sibling PowerShell `Scripts/` (`overShared.psm1`, `Invoke-overShared`,
+  `Analyze-overShared.ps1`) are all rebranded. **Preserved (real lab infra — do NOT rename):** the
+  DC hostname `ShareMapperWindows(.lab.local)`, `C:\ShareMapperLab\...`, and `SHAREMAPPERWIND$`.
+- **1.0 shipped** (`v1.0.0`, out of alpha) — GitHub release with the binary; 7/7 live acceptance.
+- **Open PRs (I don't self-merge):** #2 async tokio pipeline (rayon→`run_bounded`, Fable-approved,
+  live-identical), #3 MS-BKRP RESTORE RPC (dispatch-verified; end-to-end decrypt deferred). Merge
+  on GitHub when ready.
+- **v2 roadmap:** `ROADMAP-v2-competitive.md` — **scope is SMB & shares ONLY, not AD assessment**
+  (AD attack-paths/ADCS/domain-hygiene/multi-protocol are explicit non-goals). Lanes: content-rule
+  engine + document parsing + close MS-BKRP mass-DPAPI (for share-found blobs); BloodHound export of
+  *share* edges + share-reachability view; scan diffing + multi-domain share scale; share-exposure
+  posture score. Quick wins first (M-v2.1).
+
+### ⚠ FOLDER RENAME STILL PENDING (the one unfinished rebrand step)
+The local folder is still `C:\Users\Administrator\Documents\shareMapper` (this file and other docs
+already say `...\overShared\...` in anticipation — a deliberate, documented inconsistency). Renaming
+it is session-breaking, so finish it from a FRESH session (not one whose cwd is inside the folder):
+1. Close any shell/Claude with a cwd inside the folder.
+2. Migrate Claude's project memory: copy
+   `C:\Users\Administrator\.claude\projects\C--Users-Administrator-Documents-shareMapper`
+   → `...\C--Users-Administrator-Documents-overShared` (project key = the path with `:`/`\` → `-`).
+3. `Rename-Item C:\Users\Administrator\Documents\shareMapper overShared`.
+4. Reopen Claude Code in `C:\Users\Administrator\Documents\overShared\rust`.
+5. Verify: `git remote -v` (origin stays `overshared-rust`), then `.\build.ps1 test`.
+
+---
+
 **As of:** 2026-12-23 — **STAGE B DONE: the box is now the `lab.local` DC** (`DomainRole 5`, DC
 `ShareMapperWindows.lab.local`, forest/domain mode Windows2025). Domain lab built; pure-Rust backend
 live-verified against the DC; domain SID→name resolution (chunks 31–32) + LDAPS discovery (chunk 33)

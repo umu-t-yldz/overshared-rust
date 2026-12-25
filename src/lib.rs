@@ -10,7 +10,9 @@
 
 pub mod analysis;
 pub mod cli;
+pub mod content_rules;
 pub mod crawl;
+pub mod diff;
 pub mod discovery;
 pub mod dpapi_online;
 pub mod dpapi_resolve;
@@ -18,6 +20,7 @@ pub mod fingerprint;
 pub mod insights;
 pub mod model;
 pub mod pipeline;
+pub mod posture;
 pub mod ratelimit;
 pub mod report;
 pub mod resume;

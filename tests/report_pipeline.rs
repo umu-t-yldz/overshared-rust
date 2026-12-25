@@ -4,8 +4,8 @@
 //! No network, no credentials — exercises the whole reporting surface hermetically.
 
 use overshared::model::{
-    AccessType, Computer, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding, Share,
-    ShareAcl,
+    AccessType, Computer, ContentMatch, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding,
+    Share, ShareAcl,
 };
 use overshared::report;
 
@@ -21,6 +21,8 @@ fn sample_results() -> ScanResults {
         identity: "Everyone".into(),
         permissions: "Read".into(),
         access_type: AccessType::Allow,
+        sid: None,
+        access_mask: None,
     }];
     let share = Share {
         computer: "FS01".into(),
@@ -74,6 +76,15 @@ fn sample_results() -> ScanResults {
         files: vec![file],
         findings: vec![finding],
         secrets: vec![secret],
+        content_matches: vec![ContentMatch {
+            computer: "FS01".into(),
+            share_name: "Finance".into(),
+            relative_path: "\\notes.txt".into(),
+            unc_path: "\\\\FS01\\Finance\\notes.txt".into(),
+            rule_id: "password-assignment".into(),
+            severity: "medium".into(),
+            reason: "contains 'password='".into(),
+        }],
         started: "2026-12-03 10:00:00".into(),
         finished: "2026-12-03 10:00:05".into(),
     }
@@ -93,7 +104,8 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
 fn write_all_emits_every_modern_output() {
     let dir = unique_dir("modern");
     let r = sample_results();
-    report::write_all(&dir, &r).expect("write_all");
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights).expect("write_all");
 
     for f in [
         "computers.csv",
@@ -102,6 +114,7 @@ fn write_all_emits_every_modern_output() {
         "interesting-files.csv",
         "findings.csv",
         "secrets.csv",
+        "content-matches.csv",
         "insights-summary.csv",
         "insights-rollups.csv",
         "results.json",
@@ -129,6 +142,16 @@ fn write_all_emits_every_modern_output() {
         "exposure view present"
     );
     assert!(html.contains("Certificate / key"), "file category present");
+    // Content-rule matches surface in the dashboard and results.json.
+    assert!(
+        html.contains("Content Rules (1)"),
+        "content-rules tab present"
+    );
+    assert!(
+        html.contains("password-assignment"),
+        "content rule id rendered"
+    );
+    assert_eq!(v["content_matches"].as_array().unwrap().len(), 1);
 
     // ShareGraph relationship graph is rendered from the findings.
     assert!(html.contains("Share graph"), "share graph section present");
@@ -143,6 +166,34 @@ fn write_all_emits_every_modern_output() {
     // secrets.csv has a header line plus the one record.
     let secrets = std::fs::read_to_string(dir.join("secrets.csv")).unwrap();
     assert!(secrets.lines().count() >= 2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn csv_preserves_secret_value_but_sanitizes_identity() {
+    // Regression: formula-sanitization must NOT touch the recovered credential (an operator copies
+    // it verbatim), but MUST defuse a formula-leading identity/share so Excel can't execute it.
+    let dir = unique_dir("csvsan");
+    let mut r = sample_results();
+    // A password that begins with '=' — byte-exact fidelity is required.
+    r.secrets[0].secret = Some("=mc2-Secret!".into());
+    // An ACE trustee that begins with '=' — must be defused.
+    r.shares[0].acls[0].identity = "=cmd|'/c calc'!A1".into();
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights).expect("write_all");
+
+    let secrets = std::fs::read_to_string(dir.join("secrets.csv")).unwrap();
+    assert!(
+        secrets.contains("=mc2-Secret!") && !secrets.contains("'=mc2-Secret!"),
+        "secret value must be byte-exact (no leading quote): {secrets}"
+    );
+
+    let acls = std::fs::read_to_string(dir.join("share-acls.csv")).unwrap();
+    assert!(
+        acls.contains("'=cmd|'/c calc'!A1") || acls.contains("\"'=cmd|'/c calc'!A1\""),
+        "formula-leading identity must be prefixed with a quote: {acls}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

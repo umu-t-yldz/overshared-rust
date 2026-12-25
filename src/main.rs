@@ -8,11 +8,15 @@ use std::time::Duration;
 
 use overshared::analysis::{self, AnalysisConfig};
 use overshared::cli::Cli;
+use overshared::content_rules;
 use overshared::crawl;
+use overshared::diff;
 use overshared::discovery;
 use overshared::dpapi_online;
 use overshared::dpapi_resolve;
+use overshared::insights;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
+use overshared::posture;
 use overshared::ratelimit::RateLimiter;
 use overshared::report;
 use overshared::resume;
@@ -159,6 +163,38 @@ fn main() -> anyhow::Result<()> {
     findings.extend(data_exp);
     info!("{} finding(s)", findings.len());
 
+    // 4b. Content-rule hunting beside the typed parsers (roadmap M-v2.2): built-in rules plus an
+    // optional user TOML ruleset (`--rules`), skippable with `--no-content-rules`.
+    let content_matches = if cli.no_content_rules {
+        Vec::new()
+    } else {
+        let mut ruleset = sm_secrets::rules::RuleSet::builtin();
+        if let Some(path) = cli.rules.as_deref() {
+            match std::fs::read_to_string(path) {
+                Ok(text) => match sm_secrets::rules::RuleSet::from_toml(&text) {
+                    Ok(user) => {
+                        let n = user.len();
+                        ruleset.merge(user);
+                        info!("loaded {n} content rule(s) from {}", path.display());
+                    }
+                    Err(e) => warn!("ignoring --rules {}: {e}", path.display()),
+                },
+                Err(e) => warn!("reading --rules {}: {e}", path.display()),
+            }
+        }
+        let matches = pool.install(|| {
+            content_rules::scan_files(&files, &ruleset, content_rules::DEFAULT_MAX_RULE_FILE)
+        });
+        if !matches.is_empty() {
+            info!(
+                "{} content-rule match(es) from {} rule(s)",
+                matches.len(),
+                ruleset.len()
+            );
+        }
+        matches
+    };
+
     // 5. Report.
     let results = ScanResults {
         domain: cli.domain.clone(),
@@ -167,10 +203,31 @@ fn main() -> anyhow::Result<()> {
         files,
         findings,
         secrets,
+        content_matches,
         started,
         finished: now(),
     };
-    report::write_all(&cli.output, &results).context("writing report")?;
+
+    // Load the diff baseline BEFORE writing output: `--diff` may point at the same directory as
+    // `--output`, and `write_all` would otherwise overwrite the baseline results.json with this
+    // scan, turning the diff into current-vs-current. A missing/unreadable baseline is downgraded
+    // to a skipped-diff warning here (never fatal).
+    let diff_baseline = cli
+        .diff
+        .as_deref()
+        .and_then(|p| match diff::load_baseline(p) {
+            Ok(base) => Some(base),
+            Err(e) => {
+                warn!("scan diff skipped: {e:#}");
+                None
+            }
+        });
+
+    // Compute insights once and share it across the report, the CSV rollups, the posture score,
+    // and the exec summary (the O(n) insight/fingerprint pass must not run more than once).
+    let insights = insights::compute(&results);
+
+    report::write_all(&cli.output, &results, &insights).context("writing report")?;
 
     // Optional legacy-compatible export.
     match cli.compat.as_deref() {
@@ -182,6 +239,39 @@ fn main() -> anyhow::Result<()> {
         Some(other) => warn!("unknown --compat mode '{other}' (supported: phs); skipping"),
     }
 
+    // Optional BloodHound CE OpenGraph export of the share edges (roadmap B1).
+    if cli.bloodhound {
+        match report::write_bloodhound(&cli.output, &results) {
+            Ok((n, e)) => info!(
+                "wrote BloodHound OpenGraph ({n} node(s), {e} edge(s)) to {}",
+                cli.output.join("bloodhound.json").display()
+            ),
+            Err(e) => warn!("writing BloodHound export failed: {e:#}"),
+        }
+    }
+
+    // Share-exposure posture score + executive summary (roadmap D1). The score trend is the delta
+    // against the diff baseline when one was supplied.
+    let posture = posture::score(&insights);
+    let trend = diff_baseline.as_ref().map(|base| {
+        let base_score = posture::score(&insights::compute(base)).score;
+        i16::from(posture.score) - i16::from(base_score)
+    });
+    let exec_md = posture::exec_summary(&posture, &insights, trend);
+    let exec_path = cli.output.join("exec-summary.md");
+    if let Err(e) = std::fs::write(&exec_path, &exec_md) {
+        warn!("writing {}: {e}", exec_path.display());
+    }
+
+    // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
+    // above (a missing one is reported there); an error here is a genuine write failure, not a skip.
+    if let Some(base) = &diff_baseline {
+        if let Err(e) = run_scan_diff(base, &cli.output, &results) {
+            warn!("writing scan diff failed: {e:#}");
+        }
+    }
+
+    println!("{}", posture::console_line(&posture, trend));
     print_risk_summary(&results);
     println!(
         "Done. {} finding(s), {} secret(s). Output written to {}",
@@ -232,6 +322,45 @@ fn print_risk_summary(r: &ScanResults) {
     if let Some((ident, n)) = top {
         println!("Most-exposed trustee: '{ident}' ({n} share finding(s))");
     }
+}
+
+/// Compute and persist a share-exposure drift diff of the current scan against a pre-loaded
+/// baseline (read before `write_all`, so pointing `--diff` at the `--output` dir is safe). Writes
+/// `scan-diff.json` + `scan-diff.csv` into `output` and prints a one-line summary.
+fn run_scan_diff(
+    base: &ScanResults,
+    output: &std::path::Path,
+    results: &ScanResults,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let d = diff::diff(base, results);
+
+    let json_path = output.join("scan-diff.json");
+    let jf = std::fs::File::create(&json_path)
+        .with_context(|| format!("creating {}", json_path.display()))?;
+    let mut w = std::io::BufWriter::new(jf);
+    serde_json::to_writer_pretty(&mut w, &d)
+        .with_context(|| format!("writing {}", json_path.display()))?;
+    // Flush explicitly so a late I/O error (e.g. disk full) is surfaced, not swallowed on drop.
+    w.flush()
+        .with_context(|| format!("flushing {}", json_path.display()))?;
+
+    let csv_path = output.join("scan-diff.csv");
+    if let Err(e) = std::fs::write(&csv_path, d.to_csv()) {
+        // Keep the two artifacts consistent: if the CSV write fails after the JSON succeeded,
+        // remove the now-orphaned JSON so a consumer never reads a stale/half-written diff set.
+        let _ = std::fs::remove_file(&json_path);
+        return Err(anyhow::Error::new(e).context(format!("writing {}", csv_path.display())));
+    }
+
+    println!("{}", d.summary_line());
+    if d.is_unchanged() {
+        println!("No share-exposure drift since {}.", base.finished);
+    } else {
+        info!("wrote scan diff to {}", json_path.display());
+    }
+    Ok(())
 }
 
 /// Build the interesting-file matcher, folding in any operator-supplied `--interesting-ext` /
