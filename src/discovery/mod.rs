@@ -90,22 +90,26 @@ pub fn targets_from_list(
 }
 
 /// Filter computers down to those reachable on TCP/445, marking `reachable_445`.
-/// Runs the checks on the supplied rayon thread pool.
-pub fn filter_reachable(
-    pool: &rayon::ThreadPool,
+///
+/// Scheduled on the tokio [`crate::pipeline::run_bounded`] Semaphore runner with at most
+/// `concurrency` checks in flight. Each blocking `connect_timeout` probe runs in `spawn_blocking`;
+/// `run_bounded` preserves input order, so the returned vector keeps the input order (and thus the
+/// `reachable_445` marking) identical to the previous rayon implementation. Drive it from a tokio
+/// runtime (the caller's `rt.block_on`).
+pub async fn filter_reachable(
+    concurrency: usize,
     computers: Vec<Computer>,
     timeout: Duration,
 ) -> Vec<Computer> {
-    use rayon::prelude::*;
-    pool.install(|| {
-        computers
-            .into_par_iter()
-            .map(|mut c| {
-                c.reachable_445 = ports::is_port_open(&c.name, 445, timeout);
-                c
-            })
-            .collect()
+    crate::pipeline::run_bounded(computers, concurrency, move |mut c| async move {
+        tokio::task::spawn_blocking(move || {
+            c.reachable_445 = ports::is_port_open(&c.name, 445, timeout);
+            c
+        })
+        .await
+        .expect("port-reachability task panicked")
     })
+    .await
 }
 
 #[cfg(test)]

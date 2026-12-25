@@ -3,7 +3,7 @@
 use anyhow::Context;
 use clap::Parser;
 use log::{info, warn};
-use rayon::prelude::*;
+use std::sync::Arc;
 use std::time::Duration;
 
 use overshared::analysis::{self, AnalysisConfig};
@@ -16,6 +16,7 @@ use overshared::dpapi_online;
 use overshared::dpapi_resolve;
 use overshared::insights;
 use overshared::model::{Computer, FileEntry, RiskLevel, ScanResults, SecretFinding, Share};
+use overshared::pipeline;
 use overshared::posture;
 use overshared::ratelimit::RateLimiter;
 use overshared::report;
@@ -52,10 +53,16 @@ fn main() -> anyhow::Result<()> {
 
     let started = now();
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cli.threads.max(1))
-        .build()
-        .context("building thread pool")?;
+    // The rayon pool stays the home of CPU-bound secret parsing + content-rule hunting. It is
+    // wrapped in an `Arc` so it can be cloned into the async per-host crawl tasks (which run secret
+    // extraction on it) without changing the existing `&ThreadPool` call sites — deref coercion
+    // from `&Arc<ThreadPool>` still yields one.
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads.max(1))
+            .build()
+            .context("building thread pool")?,
+    );
 
     // Stages 1â€“3c: gather computers, shares, crawled files, and the secrets extracted from them â€”
     // offline from a local path, or over SMB (discovery â†’ reachability â†’ enumerate â†’ crawl â†’
@@ -391,7 +398,7 @@ fn build_matcher(cli: &Cli) -> crawl::InterestingMatcher {
 /// Offline gather: crawl a local directory as a single pseudo-share (no network).
 fn gather_local(
     cli: &Cli,
-    pool: &rayon::ThreadPool,
+    pool: &Arc<rayon::ThreadPool>,
     lp: &std::path::Path,
 ) -> (
     Vec<Computer>,
@@ -441,7 +448,18 @@ fn scan_for_secrets(
     pool: &rayon::ThreadPool,
     files: &[FileEntry],
 ) -> Vec<SecretFinding> {
-    if cli.no_secrets || files.is_empty() {
+    scan_files_on_pool(cli.no_secrets, pool, files)
+}
+
+/// Core of [`scan_for_secrets`], parameterised on the `--no-secrets` flag rather than the whole
+/// `Cli`, so it can be invoked from an owned-capture async crawl task (which cannot borrow `cli`).
+/// Behaviour is identical: honor `--no-secrets`, skip empty inputs, parse on the rayon pool.
+fn scan_files_on_pool(
+    no_secrets: bool,
+    pool: &rayon::ThreadPool,
+    files: &[FileEntry],
+) -> Vec<SecretFinding> {
+    if no_secrets || files.is_empty() {
         Vec::new()
     } else {
         pool.install(|| {
@@ -833,14 +851,19 @@ fn nt_hash_bytes(cli: &Cli) -> Option<Vec<u8>> {
 /// rate limiter and resume checkpoints are global on purpose: sharing them keeps lockout accounting
 /// and resume semantics identical to a single-domain run even when scanning many domains.
 struct SmbShared {
-    enumerator: Box<dyn smb::ShareEnumerator>,
+    /// `Send + Sync` trait object; behind an `Arc` so each async enumerate task can own a clone.
+    enumerator: Arc<dyn smb::ShareEnumerator>,
     /// Kerberos TGT (single-domain only; `--domains-file` forbids the realm-specific Kerberos flags).
     kerb: Option<smb::pure::KerberosAuth>,
     /// Credential for the pure-Rust session crawl, or `None` for the OS-UNC / caller-context path.
     pure_crawl_cred: Option<sm_auth::Credential>,
-    limiter: RateLimiter,
-    checkpoint: resume::Checkpoint,
-    crawl_ckpt: resume::CrawlCheckpoint,
+    /// `Mutex`-backed (`Send + Sync`); an `Arc` handle is cloned into each task. `acquire()` blocks,
+    /// so it is only ever called inside `spawn_blocking`.
+    limiter: Arc<RateLimiter>,
+    /// `Mutex`-backed (`Send + Sync`); shared into the enumerate tasks behind an `Arc`.
+    checkpoint: Arc<resume::Checkpoint>,
+    /// `Mutex`-backed (`Send + Sync`); shared into the per-host crawl tasks behind an `Arc`.
+    crawl_ckpt: Arc<resume::CrawlCheckpoint>,
 }
 
 /// Where one shard's target computers come from.
@@ -884,7 +907,8 @@ fn qualify_host(name: &str, domain: &str) -> String {
 #[allow(clippy::type_complexity)]
 fn gather_smb_one_domain(
     cli: &Cli,
-    pool: &rayon::ThreadPool,
+    pool: &Arc<rayon::ThreadPool>,
+    rt: &tokio::runtime::Runtime,
     source: ShardSource<'_>,
     domain_tag: Option<&str>,
     shared: &SmbShared,
@@ -894,6 +918,13 @@ fn gather_smb_one_domain(
     Vec<FileEntry>,
     Vec<SecretFinding>,
 )> {
+    // Fan-outs below schedule each host's synchronous, runtime-spinning work in `spawn_blocking`
+    // via `pipeline::run_bounded`, capped at `concurrency` in flight (matching the old rayon pool
+    // size) and returned in input order. `domain_tag` is cloned to an owned `Option<String>` so it
+    // can cross into the `'static` tasks; the keyed checkpoint calls take `.as_deref()` of it.
+    let concurrency = cli.threads.max(1);
+    let domain_tag_owned: Option<String> = domain_tag.map(str::to_string);
+
     // 1. Build this shard's target computer list.
     let mut computers: Vec<Computer> = match source {
         ShardSource::List => {
@@ -940,7 +971,7 @@ fn gather_smb_one_domain(
             c.reachable_445 = true;
         }
     } else {
-        computers = discovery::filter_reachable(pool, computers, timeout);
+        computers = rt.block_on(discovery::filter_reachable(concurrency, computers, timeout));
     }
     let reachable: Vec<Computer> = computers
         .iter()
@@ -951,29 +982,43 @@ fn gather_smb_one_domain(
 
     // 3. Enumerate shares + ACLs over the run-wide enumerator / limiter / checkpoint. Checkpoint
     // calls are keyed by `domain_tag` (None = legacy host-only key).
-    let shares: Vec<Share> = pool.install(|| {
-        reachable
-            .par_iter()
-            .flat_map(|c| {
-                // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
-                if let Some(cached) = shared.checkpoint.cached_shares_keyed(domain_tag, &c.name) {
-                    return cached;
-                }
-                shared.limiter.acquire();
-                match shared.enumerator.enumerate(&c.name) {
-                    Ok(s) => {
-                        shared.checkpoint.record_keyed(domain_tag, &c.name, &s);
-                        s
+    // Enumerate each reachable host, at most `concurrency` connections in flight. `run_bounded`
+    // preserves input order, so flattening the per-host share lists reproduces the previous
+    // `par_iter().flat_map().collect()` ordering exactly. The per-host body (checkpoint
+    // short-circuit, `limiter.acquire()`, `enumerator.enumerate`, record/warn) is unchanged; it
+    // runs in `spawn_blocking` because it blocks and spins its own current-thread runtime.
+    let host_names: Vec<String> = reachable.iter().map(|c| c.name.clone()).collect();
+    let per_host_shares: Vec<Vec<Share>> =
+        rt.block_on(pipeline::run_bounded(host_names, concurrency, |name| {
+            let checkpoint = Arc::clone(&shared.checkpoint);
+            let limiter = Arc::clone(&shared.limiter);
+            let enumerator = Arc::clone(&shared.enumerator);
+            let domain_tag = domain_tag_owned.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let domain_tag = domain_tag.as_deref();
+                    // Already enumerated on a previous run: reuse the checkpointed shares, no connect.
+                    if let Some(cached) = checkpoint.cached_shares_keyed(domain_tag, &name) {
+                        return cached;
                     }
-                    // A failed host is intentionally not recorded, so a resume retries it.
-                    Err(e) => {
-                        warn!("{}: {}", c.name, e);
-                        Vec::new()
+                    limiter.acquire();
+                    match enumerator.enumerate(&name) {
+                        Ok(s) => {
+                            checkpoint.record_keyed(domain_tag, &name, &s);
+                            s
+                        }
+                        // A failed host is intentionally not recorded, so a resume retries it.
+                        Err(e) => {
+                            warn!("{}: {}", name, e);
+                            Vec::new()
+                        }
                     }
-                }
-            })
-            .collect()
-    });
+                })
+                .await
+                .expect("enumerate task panicked")
+            }
+        }));
+    let shares: Vec<Share> = per_host_shares.into_iter().flatten().collect();
     info!("enumerated {} share(s)", shares.len());
 
     // 3b/3c. Crawl readable shares for files / interesting files, then extract secrets. On the
@@ -1010,39 +1055,58 @@ fn gather_smb_one_domain(
                 .into_iter()
                 .map(|(h, n)| (h.to_string(), n))
                 .collect();
-            let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = pool.install(|| {
-                groups
-                    .par_iter()
-                    .map(|(host, names)| {
-                        // Crawled in a previous run: reuse stored files + secrets, no connect.
-                        if let Some(cached) = shared.crawl_ckpt.cached_keyed(domain_tag, host) {
-                            return cached;
-                        }
-                        shared.limiter.acquire();
-                        let crawled = if let Some(ka) = shared.kerb.as_ref() {
-                            smb::pure::crawl_host_files_kerberos(host, ka, names, &ccfg, &matcher)
-                        } else {
-                            let cred = shared
-                                .pure_crawl_cred
-                                .as_ref()
-                                .expect("pure crawl credential");
-                            smb::pure::crawl_host_files(host, cred, names, &ccfg, &matcher)
-                        };
-                        match crawled {
-                            Ok(f) => {
-                                let s = scan_for_secrets(cli, pool, &f);
-                                shared.crawl_ckpt.record_keyed(domain_tag, host, &f, &s);
-                                (f, s)
+            // One task per host, at most `concurrency` in flight; `run_bounded` keeps input order,
+            // so concatenating the results matches the previous `par_iter().map().collect()` order.
+            // Each host's body (checkpoint short-circuit, `limiter.acquire()`, kerberos-vs-cred
+            // crawl, secret extraction on the rayon pool, `crawl_ckpt.record_keyed`) is unchanged; it
+            // runs in `spawn_blocking` because the crawl blocks and spins its own current-thread
+            // runtime. Owned captures (no `&cli`): `no_secrets`, a cloned rayon pool handle, the
+            // `CrawlConfig`/matcher/kerb/cred clones, and `domain_tag` as an owned `Option<String>`.
+            let no_secrets = cli.no_secrets;
+            let per_host: Vec<(Vec<FileEntry>, Vec<SecretFinding>)> = rt.block_on(
+                pipeline::run_bounded(groups, concurrency, |(host, names)| {
+                    let crawl_ckpt = Arc::clone(&shared.crawl_ckpt);
+                    let limiter = Arc::clone(&shared.limiter);
+                    let pool = Arc::clone(pool);
+                    let ccfg = ccfg.clone();
+                    let matcher = matcher.clone();
+                    let kerb = shared.kerb.clone();
+                    let pure_crawl_cred = shared.pure_crawl_cred.clone();
+                    let domain_tag = domain_tag_owned.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let domain_tag = domain_tag.as_deref();
+                            // Crawled in a previous run: reuse stored files + secrets, no connect.
+                            if let Some(cached) = crawl_ckpt.cached_keyed(domain_tag, &host) {
+                                return cached;
                             }
-                            // A failed host is not recorded, so a resume retries it.
-                            Err(e) => {
-                                warn!("{host}: crawl: {e}");
-                                (Vec::new(), Vec::new())
+                            limiter.acquire();
+                            let crawled = if let Some(ka) = kerb.as_ref() {
+                                smb::pure::crawl_host_files_kerberos(
+                                    &host, ka, &names, &ccfg, &matcher,
+                                )
+                            } else {
+                                let cred = pure_crawl_cred.as_ref().expect("pure crawl credential");
+                                smb::pure::crawl_host_files(&host, cred, &names, &ccfg, &matcher)
+                            };
+                            match crawled {
+                                Ok(f) => {
+                                    let s = scan_files_on_pool(no_secrets, &pool, &f);
+                                    crawl_ckpt.record_keyed(domain_tag, &host, &f, &s);
+                                    (f, s)
+                                }
+                                // A failed host is not recorded, so a resume retries it.
+                                Err(e) => {
+                                    warn!("{host}: crawl: {e}");
+                                    (Vec::new(), Vec::new())
+                                }
                             }
-                        }
-                    })
-                    .collect()
-            });
+                        })
+                        .await
+                        .expect("crawl task panicked")
+                    }
+                }),
+            );
             let mut files = Vec::new();
             let mut secrets = Vec::new();
             for (f, s) in per_host {
@@ -1054,12 +1118,30 @@ fn gather_smb_one_domain(
             // Caller-context backends (Windows-native / libsmbclient): crawl via the OS UNC layer,
             // then extract secrets by reading from the UNC path on demand (no crawl checkpoint —
             // the live filesystem is re-read on resume, unlike the pure path's in-session bytes).
-            let files: Vec<FileEntry> = pool.install(|| {
-                shares
-                    .par_iter()
-                    .flat_map(|s| crawl::crawl_share(&s.computer, &s.name, &ccfg, &matcher))
-                    .collect()
-            });
+            // One task per share, at most `concurrency` in flight; `run_bounded` keeps input order,
+            // so flattening reproduces the previous `par_iter().flat_map().collect()` ordering. No
+            // `limiter.acquire()` here — the native path never throttled the OS-UNC crawl. The
+            // single trailing `scan_for_secrets` over all files is preserved unchanged.
+            let share_targets: Vec<(String, String)> = shares
+                .iter()
+                .map(|s| (s.computer.clone(), s.name.clone()))
+                .collect();
+            let per_share: Vec<Vec<FileEntry>> = rt.block_on(pipeline::run_bounded(
+                share_targets,
+                concurrency,
+                |(computer, name)| {
+                    let ccfg = ccfg.clone();
+                    let matcher = matcher.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crawl::crawl_share(&computer, &name, &ccfg, &matcher)
+                        })
+                        .await
+                        .expect("crawl_share task panicked")
+                    }
+                },
+            ));
+            let files: Vec<FileEntry> = per_share.into_iter().flatten().collect();
             let secrets = scan_for_secrets(cli, pool, &files);
             (files, secrets)
         };
@@ -1078,7 +1160,7 @@ fn gather_smb_one_domain(
 #[allow(clippy::type_complexity)]
 fn gather_smb(
     cli: &Cli,
-    pool: &rayon::ThreadPool,
+    pool: &Arc<rayon::ThreadPool>,
 ) -> anyhow::Result<(
     Vec<Computer>,
     Vec<Share>,
@@ -1172,19 +1254,32 @@ fn gather_smb(
     // single-domain path ran discovery first; building the one shared TGT/credential ahead of all
     // shards is intentional (not lazy per shard) and does not change single-domain behavior.
     let shared = SmbShared {
-        enumerator,
+        enumerator: Arc::from(enumerator),
         kerb,
         pure_crawl_cred,
-        limiter,
-        checkpoint,
-        crawl_ckpt,
+        limiter: Arc::new(limiter),
+        checkpoint: Arc::new(checkpoint),
+        crawl_ckpt: Arc::new(crawl_ckpt),
     };
+
+    // One multi-threaded tokio runtime drives the per-host/per-share I/O fan-outs for EVERY domain
+    // shard (built once here, reused across shards, dropped when `gather_smb` returns). Scoped to
+    // this function on purpose: `main()` must have no active runtime when DPAPI online recovery
+    // later builds its own current-thread runtime, so this one is never installed as a global guard.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // Match the old rayon pool's exact-thread-count behavior at high `--threads`: the fan-out
+        // peak is `concurrency` blocking tasks (reachability/enumerate/crawl phases run
+        // sequentially), so keep at least that many blocking threads, never below tokio's 512 default.
+        .max_blocking_threads(cli.threads.max(1).max(512))
+        .build()
+        .context("building tokio runtime")?;
 
     // Run each domain shard SEQUENTIALLY with per-domain error isolation, then concatenate the
     // results into one merged run. Sequential on purpose: the RateLimiter is global/shared so
-    // concurrent domains would serialize on it anyway; the inner par_iter already saturates the
-    // pool; and sequential keeps lockout accounting identical to a single-domain run — the smallest
-    // change that scales to many domains.
+    // concurrent domains would serialize on it anyway; the inner bounded fan-out already saturates
+    // the available concurrency; and sequential keeps lockout accounting identical to a
+    // single-domain run — the smallest change that scales to many domains.
     let mut all_computers = Vec::new();
     let mut all_shares = Vec::new();
     let mut all_files = Vec::new();
@@ -1205,7 +1300,7 @@ fn gather_smb(
                 domain: Some(spec.domain.as_str()),
                 base_dn: spec.base_dn.as_deref(),
             };
-            match gather_smb_one_domain(cli, pool, source, Some(&spec.domain), &shared) {
+            match gather_smb_one_domain(cli, pool, &rt, source, Some(&spec.domain), &shared) {
                 Ok((c, s, f, sec)) => {
                     succeeded += 1;
                     all_computers.extend(c);
@@ -1227,7 +1322,8 @@ fn gather_smb(
     } else if cli.target.is_some() || cli.host_file.is_some() {
         // Host list (no AD discovery). Precedence matches the pre-sharding code: a list wins over
         // --dc. `domain_tag = None` -> computers untagged, checkpoints keyed by host only (legacy).
-        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, ShardSource::List, None, &shared)?;
+        let (c, s, f, sec) =
+            gather_smb_one_domain(cli, pool, &rt, ShardSource::List, None, &shared)?;
         all_computers.extend(c);
         all_shares.extend(s);
         all_files.extend(f);
@@ -1240,7 +1336,7 @@ fn gather_smb(
             domain: cli.domain.as_deref(),
             base_dn: cli.base_dn.as_deref(),
         };
-        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, source, None, &shared)?;
+        let (c, s, f, sec) = gather_smb_one_domain(cli, pool, &rt, source, None, &shared)?;
         all_computers.extend(c);
         all_shares.extend(s);
         all_files.extend(f);
