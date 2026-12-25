@@ -24,7 +24,7 @@
 //! an exposure *surface* view, not an effective-permissions resolver).
 
 use crate::analysis;
-use crate::model::{AccessType, ScanResults};
+use crate::model::{AccessType, ScanResults, Share, ShareAcl};
 use crate::report::bloodhound;
 use std::collections::HashMap;
 
@@ -55,8 +55,8 @@ impl Via {
         }
     }
 
-    /// Stable CSV token (`direct-ace` / `broad-group`).
-    fn csv_token(self) -> &'static str {
+    /// Stable token (`direct-ace` / `broad-group`) for the CSV and the BloodHound edge `via`.
+    pub(crate) fn token(self) -> &'static str {
         match self {
             Via::DirectAce => "direct-ace",
             Via::BroadGroup => "broad-group",
@@ -190,34 +190,82 @@ fn build_indexes(r: &ScanResults) -> (HashMap<(String, String), Sensitivity>, Pa
     (map, paths)
 }
 
-/// Build the reachability view from a scan. One row per `(computer, share, Allow-ACE trustee)` on a
-/// sensitive, non-excluded share. See the module docs for the model.
-pub fn compute(r: &ScanResults) -> Reachability {
-    let (sens, share_paths) = build_indexes(r);
-    let mut rows: Vec<Reach> = Vec::new();
+/// Precomputed per-share signals for a scan: the sensitivity table and the per-share path index,
+/// both built in one pass over the scan (via [`build_indexes`]). Shared by the reachability view
+/// (`compute`) and the BloodHound export (`bloodhound::build`), so the O(n) file/secret/content
+/// pass runs once per consumer rather than per share.
+pub(crate) struct ShareSignals {
+    sens: HashMap<(String, String), Sensitivity>,
+    paths: PathIndex,
+}
 
-    for share in &r.shares {
-        // SYSVOL / print$ / … never appear, even if fingerprinted sensitive.
-        if analysis::is_excluded_share(&share.name) {
-            continue;
-        }
-        let mut sensitivity = sens
+impl ShareSignals {
+    /// Build the per-share indexes from a scan.
+    pub(crate) fn build(r: &ScanResults) -> Self {
+        let (sens, paths) = build_indexes(r);
+        Self { sens, paths }
+    }
+
+    /// Cloned gating counts for a share (`role` always `None` — it is filled separately by
+    /// [`ShareSignals::role`], which needs the share's name + file listing). Defaults to all-zero
+    /// when the share has no markers.
+    pub(crate) fn markers(&self, share: &Share) -> Sensitivity {
+        let mut s = self
+            .sens
             .get(&key(&share.computer, &share.name))
             .cloned()
             .unwrap_or_default();
-        if !sensitivity.is_sensitive() {
-            continue;
-        }
-        // Fingerprint role for the summary cell (display only — does not gate sensitivity). Paths
-        // come from the one-pass index built above, not a per-share rescan of `r.files`.
-        let paths: Vec<&str> = share_paths
+        s.role = None;
+        s
+    }
+
+    /// Heuristic fingerprint role for a share, or `None` when it classifies to
+    /// [`fingerprint::UNKNOWN`]. Kept lazy/separate from [`markers`] so `compute` fingerprints only
+    /// sensitive shares. Paths come from the one-pass index, not a per-share rescan of `r.files`.
+    pub(crate) fn role(&self, share: &Share) -> Option<String> {
+        let paths: Vec<&str> = self
+            .paths
             .get(&key(&share.computer, &share.name))
             .map(|v| v.iter().map(String::as_str).collect())
             .unwrap_or_default();
         let role = crate::fingerprint::classify_share(&share.name, &paths);
-        if role != crate::fingerprint::UNKNOWN {
-            sensitivity.role = Some(role.to_string());
+        (role != crate::fingerprint::UNKNOWN).then(|| role.to_string())
+    }
+
+    /// A share is a reachability/sensitivity surface if it is not excluded (SYSVOL, print$, …) and
+    /// at least one marker fired.
+    pub(crate) fn is_sensitive(share: &Share, s: &Sensitivity) -> bool {
+        !analysis::is_excluded_share(&share.name) && s.is_sensitive()
+    }
+}
+
+/// Classify how an `Allow` ACE's trustee reaches the share: broad well-known group (by name or SID)
+/// vs. a specific principal. The single source of truth for both the reachability view and the
+/// BloodHound edge `via` property.
+pub(crate) fn via_for(acl: &ShareAcl) -> Via {
+    if analysis::is_broad_trustee(&acl.identity, acl.sid.as_deref()) {
+        Via::BroadGroup
+    } else {
+        Via::DirectAce
+    }
+}
+
+/// Build the reachability view from a scan. One row per `(computer, share, Allow-ACE trustee)` on a
+/// sensitive, non-excluded share. See the module docs for the model.
+pub fn compute(r: &ScanResults) -> Reachability {
+    let signals = ShareSignals::build(r);
+    let mut rows: Vec<Reach> = Vec::new();
+
+    for share in &r.shares {
+        // SYSVOL / print$ / … never appear (even if fingerprinted sensitive); and a share with no
+        // markers is skipped — `is_sensitive` folds both checks.
+        let mut sensitivity = signals.markers(share);
+        if !ShareSignals::is_sensitive(share, &sensitivity) {
+            continue;
         }
+        // Fingerprint role for the summary cell (display only — does not gate sensitivity), lazily
+        // so only sensitive shares are fingerprinted.
+        sensitivity.role = signals.role(share);
 
         for acl in &share.acls {
             // Only Allow ACEs are a reachability surface; Deny is not modeled (see module docs).
@@ -230,11 +278,6 @@ pub fn compute(r: &ScanResults) -> Reachability {
             if !can_read && !can_write {
                 continue;
             }
-            let via = if analysis::is_broad_trustee(&acl.identity, acl.sid.as_deref()) {
-                Via::BroadGroup
-            } else {
-                Via::DirectAce
-            };
             rows.push(Reach {
                 computer: share.computer.clone(),
                 share_name: share.name.clone(),
@@ -244,7 +287,7 @@ pub fn compute(r: &ScanResults) -> Reachability {
                 permissions: acl.permissions.clone(),
                 can_read,
                 can_write,
-                via,
+                via: via_for(acl),
                 sensitivity: sensitivity.clone(),
             });
         }
@@ -307,7 +350,7 @@ pub(crate) fn access_token(r: &Reach) -> &'static str {
 
 /// CSV `via` token for a row.
 pub(crate) fn via_token(r: &Reach) -> &'static str {
-    r.via.csv_token()
+    r.via.token()
 }
 
 #[cfg(test)]

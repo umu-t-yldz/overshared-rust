@@ -226,7 +226,9 @@ pub struct Cli {
     /// Also emit a BloodHound CE OpenGraph JSON (`bloodhound.json`) of the share edges —
     /// Computer→Share (hosts) and Trustee→Share (CanRead/CanWrite) — for ingest into BloodHound.
     /// Trustees are keyed by SID (pure-Rust backend) so they align with existing AD principal
-    /// nodes. Share-assessment data only; no SharpHound-style AD collection.
+    /// nodes. Share nodes carry the sensitivity signal (sensitive flag + interesting/secret/content
+    /// counts + role) and access edges carry `via` (direct-ace/broad-group) and `sensitive`; counts
+    /// only, never secret values. Share-assessment data only; no SharpHound-style AD collection.
     #[arg(long, default_value_t = false)]
     pub bloodhound: bool,
 

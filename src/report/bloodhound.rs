@@ -16,8 +16,27 @@
 //! coincides with the matching AD principal BloodHound already holds (BloodHound keys principals by
 //! SID) — the share edges then attach to real users/groups. When no SID is available the trustee is
 //! a self-contained, name-keyed node, so the export is always valid on its own.
+//!
+//! ## B2 sensitivity + reachability enrichment
+//!
+//! Each share node additionally carries the B2 exposure signal reused from
+//! [`crate::report::reachability`] — as **properties only** (no new edge kind, no new output file):
+//! `sensitive` (bool), `interestingfiles`, `secretcount`, `contentmatches` (counts), `dataexposure`
+//! (bool), and `role` (the fingerprint label, present only when known). Each `CanRead`/`CanWrite`
+//! access edge carries `via` (`direct-ace` / `broad-group`, the breadth of the trustee named on the
+//! ACE) and `sensitive` (whether the reached share is sensitive); the `HostsShare` edge stays
+//! property-free.
+//!
+//! **No-secret-values invariant:** the graph never contains recovered secret *material* — only
+//! counts and classifications. `secretcount` is deliberately named to make clear it is a count, not
+//! a value. Secret values, usernames, secret kinds, content-rule reasons and interesting-file names
+//! are all omitted.
+//!
+//! This enrichment is still **properties only**: it performs NO SharpHound-style AD pathing and NO
+//! group-membership expansion — a broad group is flagged by its name/SID on the ACE alone.
 
 use crate::model::{AccessType, ScanResults, Share, ShareAcl};
+use crate::report::reachability::{self, Sensitivity, Via};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,6 +104,14 @@ fn str_val(s: &str) -> serde_json::Value {
     serde_json::Value::String(s.to_string())
 }
 
+fn num_val(n: usize) -> serde_json::Value {
+    serde_json::Value::Number((n as u64).into())
+}
+
+fn bool_val(b: bool) -> serde_json::Value {
+    serde_json::Value::Bool(b)
+}
+
 fn by_id(id: &str) -> EndRef {
     EndRef {
         value: id.to_string(),
@@ -129,7 +156,7 @@ fn computer_node(id: String, computer: &str) -> Node {
     }
 }
 
-fn share_node(id: String, share: &Share) -> Node {
+fn share_node(id: String, share: &Share, sens: &Sensitivity, sensitive: bool) -> Node {
     let mut p = Props::new();
     p.insert(
         "name".into(),
@@ -142,6 +169,15 @@ fn share_node(id: String, share: &Share) -> Node {
     }
     if let Some(remark) = &share.remark {
         p.insert("remark".into(), str_val(remark));
+    }
+    // B2 sensitivity signal — counts and flags only, NEVER secret material (see module docs).
+    p.insert("sensitive".into(), bool_val(sensitive));
+    p.insert("interestingfiles".into(), num_val(sens.interesting_files));
+    p.insert("secretcount".into(), num_val(sens.secrets));
+    p.insert("contentmatches".into(), num_val(sens.content_matches));
+    p.insert("dataexposure".into(), bool_val(sens.data_exposure));
+    if let Some(role) = &sens.role {
+        p.insert("role".into(), str_val(role));
     }
     Node {
         id,
@@ -232,15 +268,33 @@ fn perm_rank(p: &str) -> u8 {
     }
 }
 
+/// A trustee's folded capability across all its `Allow` ACEs on one share: unioned read/write, the
+/// most-permissive permission label (by `rank`), and whether *any* folded ACE named a broad
+/// well-known group (`broad` wins across the fold → the edge's `via`).
+struct Cap {
+    read: bool,
+    write: bool,
+    perm: String,
+    rank: u8,
+    broad: bool,
+}
+
 /// Build the OpenGraph payload from a scan's shares + ACLs. Only `Allow` ACEs become access edges.
+/// Share nodes and access edges carry the B2 sensitivity/reachability signal as properties (see the
+/// module docs); the computation reuses [`reachability::ShareSignals`] and performs no AD pathing.
 pub fn build(r: &ScanResults) -> OpenGraph {
+    let signals = reachability::ShareSignals::build(r);
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut edges: Vec<Edge> = Vec::new();
     // Dedup edges on (start, end, kind): a trustee can appear in several ACEs that fold to the same
     // capability, and a trustee reaches a share once per capability.
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
 
-    let mut add_edge = |start: &str, end: &str, kind: &str, permission: Option<&str>| {
+    let mut add_edge = |start: &str,
+                        end: &str,
+                        kind: &str,
+                        permission: Option<&str>,
+                        extra: Option<(Via, bool)>| {
         let key = (start.to_string(), end.to_string(), kind.to_string());
         if !seen.insert(key) {
             return;
@@ -248,6 +302,11 @@ pub fn build(r: &ScanResults) -> OpenGraph {
         let mut props = Props::new();
         if let Some(p) = permission {
             props.insert("permission".into(), str_val(p));
+        }
+        // Access edges carry the reachability signal; the HostsShare edge passes `None`.
+        if let Some((via, sensitive)) = extra {
+            props.insert("via".into(), str_val(via.token()));
+            props.insert("sensitive".into(), bool_val(sensitive));
         }
         edges.push(Edge {
             start: by_id(start),
@@ -262,16 +321,22 @@ pub fn build(r: &ScanResults) -> OpenGraph {
         nodes
             .entry(cid.clone())
             .or_insert_with(|| computer_node(cid.clone(), &share.computer));
+
+        // B2 signal for this share: gating counts + role, and whether the share is sensitive.
+        let mut sens = signals.markers(share);
+        sens.role = signals.role(share);
+        let sensitive = reachability::ShareSignals::is_sensitive(share, &sens);
+
         let sid = share_id(&share.computer, &share.name);
         nodes
             .entry(sid.clone())
-            .or_insert_with(|| share_node(sid.clone(), share));
-        add_edge(&cid, &sid, EDGE_HOSTS, None);
+            .or_insert_with(|| share_node(sid.clone(), share, &sens, sensitive));
+        add_edge(&cid, &sid, EDGE_HOSTS, None, None);
 
         // Aggregate each trustee's capability across all its Allow ACEs on this share, keeping the
         // most-permissive permission label so a low-rank ACE ("Read") seen before a high-rank one
         // ("Full Control") does not understate the edge.
-        let mut caps: BTreeMap<String, (bool, bool, String, u8)> = BTreeMap::new();
+        let mut caps: BTreeMap<String, Cap> = BTreeMap::new();
         for a in &share.acls {
             if a.access_type != AccessType::Allow {
                 continue;
@@ -285,25 +350,50 @@ pub fn build(r: &ScanResults) -> OpenGraph {
                 .or_insert_with(|| trustee_node(tid.clone(), a));
             let (read, write) = rights(a);
             let rank = perm_rank(&a.permissions);
-            let e = caps
-                .entry(tid)
-                .or_insert((false, false, a.permissions.clone(), rank));
-            e.0 |= read;
-            e.1 |= write;
-            if rank >= e.3 {
-                e.3 = rank;
-                e.2 = a.permissions.clone();
+            let broad = reachability::via_for(a) == Via::BroadGroup;
+            let e = caps.entry(tid).or_insert_with(|| Cap {
+                read: false,
+                write: false,
+                perm: a.permissions.clone(),
+                rank,
+                broad: false,
+            });
+            e.read |= read;
+            e.write |= write;
+            // Broad wins across folded ACEs: if any ACE for this trustee is a broad group, the
+            // reach is via a broad group.
+            e.broad |= broad;
+            if rank >= e.rank {
+                e.rank = rank;
+                e.perm = a.permissions.clone();
             }
         }
-        for (tid, (read, write, perm, _)) in caps {
-            if read {
-                add_edge(&tid, &sid, EDGE_CANREAD, Some(&perm));
+        for (tid, cap) in caps {
+            let via = if cap.broad {
+                Via::BroadGroup
+            } else {
+                Via::DirectAce
+            };
+            let extra = Some((via, sensitive));
+            if cap.read {
+                add_edge(&tid, &sid, EDGE_CANREAD, Some(&cap.perm), extra);
             }
-            if write {
-                add_edge(&tid, &sid, EDGE_CANWRITE, Some(&perm));
+            if cap.write {
+                add_edge(&tid, &sid, EDGE_CANWRITE, Some(&cap.perm), extra);
             }
         }
     }
+
+    // Determinism: nodes are already ordered by id (BTreeMap) and each Props is key-sorted
+    // (BTreeMap); sort the edges by their unique (start, end, kind) triple so two runs over the same
+    // scan serialize identically regardless of share/ACE iteration order.
+    edges.sort_by(|a, b| {
+        a.start
+            .value
+            .cmp(&b.start.value)
+            .then_with(|| a.end.value.cmp(&b.end.value))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
 
     OpenGraph {
         graph: Graph {
@@ -319,7 +409,10 @@ pub fn build(r: &ScanResults) -> OpenGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Computer, ScanResults, Share, ShareAcl};
+    use crate::model::{
+        Computer, ContentMatch, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding, Share,
+        ShareAcl,
+    };
 
     fn acl(identity: &str, perms: &str, sid: Option<&str>, allow: bool) -> ShareAcl {
         acl_mask(identity, perms, sid, allow, None)
@@ -350,16 +443,296 @@ mod tests {
     }
 
     fn results(acls: Vec<ShareAcl>) -> ScanResults {
+        results_named("Finance", acls)
+    }
+
+    /// A one-share scan on FS01 with a chosen share name (no markers → non-sensitive).
+    fn results_named(share_name: &str, acls: Vec<ShareAcl>) -> ScanResults {
         ScanResults {
             computers: vec![Computer::new("FS01")],
             shares: vec![Share {
                 computer: "FS01".into(),
-                name: "Finance".into(),
-                path: Some("C:\\Finance".into()),
+                name: share_name.into(),
+                path: Some(format!("C:\\{share_name}")),
                 remark: None,
                 acls,
             }],
             ..Default::default()
+        }
+    }
+
+    // --- B2 sensitivity fixtures. Each uses a distinctive sentinel so `no_secret_values_in_graph`
+    // can assert none of the underlying material leaks into the exported graph. ---
+
+    const SENTINEL_FILE: &str = "project-topsecret.pfx";
+    const SENTINEL_SECRET: &str = "S3ntinel-P4ss-Value!";
+    const SENTINEL_USER: &str = "svc-sentinel-acct";
+    const SENTINEL_KIND: &str = "gpp-cpassword";
+    const SENTINEL_REASON: &str = "contains sentinel 'password=' assignment";
+
+    fn interesting_file(share: &str) -> FileEntry {
+        FileEntry {
+            computer: "FS01".into(),
+            share_name: share.into(),
+            unc_path: format!("\\\\FS01\\{share}\\{SENTINEL_FILE}"),
+            relative_path: format!("\\{SENTINEL_FILE}"),
+            is_dir: false,
+            size: 10,
+            created: None,
+            modified: None,
+            accessed: None,
+            interesting: true,
+            interest_reason: Some("Certificate / key".into()),
+            content: None,
+        }
+    }
+
+    fn secret_finding(share: &str) -> SecretFinding {
+        SecretFinding {
+            computer: "FS01".into(),
+            share_name: share.into(),
+            relative_path: "\\gpp\\Groups.xml".into(),
+            unc_path: format!("\\\\FS01\\{share}\\gpp\\Groups.xml"),
+            kind: SENTINEL_KIND.into(),
+            username: Some(SENTINEL_USER.into()),
+            secret: Some(SENTINEL_SECRET.into()),
+            note: None,
+            decrypted: true,
+        }
+    }
+
+    fn content_match(share: &str) -> ContentMatch {
+        ContentMatch {
+            computer: "FS01".into(),
+            share_name: share.into(),
+            relative_path: "\\notes.txt".into(),
+            unc_path: format!("\\\\FS01\\{share}\\notes.txt"),
+            rule_id: "password-assignment".into(),
+            severity: "medium".into(),
+            reason: SENTINEL_REASON.into(),
+        }
+    }
+
+    fn data_exposure_finding(share: &str) -> Finding {
+        Finding {
+            computer: "FS01".into(),
+            share_name: share.into(),
+            share_path: None,
+            identity: "Everyone".into(),
+            permissions: "Read".into(),
+            risk: RiskLevel::HighRisk,
+            reason: format!("Broad trustee 'Everyone' can read {share} (high-value data exposure)"),
+        }
+    }
+
+    /// Push an interesting file + a secret + a content match for `share`, making it sensitive.
+    fn mark_sensitive(r: &mut ScanResults, share: &str) {
+        r.files.push(interesting_file(share));
+        r.secrets.push(secret_finding(share));
+        r.content_matches.push(content_match(share));
+    }
+
+    /// The single share node in a graph.
+    fn share_props(g: &OpenGraph) -> &Props {
+        &g.graph
+            .nodes
+            .iter()
+            .find(|n| n.kinds == [KIND_SHARE])
+            .expect("share node")
+            .properties
+    }
+
+    /// The first edge of `kind` in a graph.
+    fn edge_of<'a>(g: &'a OpenGraph, kind: &str) -> &'a Edge {
+        g.graph
+            .edges
+            .iter()
+            .find(|e| e.kind == kind)
+            .expect("edge of requested kind")
+    }
+
+    #[test]
+    fn sensitive_share_node_carries_signal() {
+        let mut r = results(vec![acl("Everyone", "Read", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        let g = build(&r);
+        let p = share_props(&g);
+        assert_eq!(p["sensitive"].as_bool(), Some(true));
+        assert_eq!(p["interestingfiles"].as_u64(), Some(1));
+        assert_eq!(p["secretcount"].as_u64(), Some(1));
+        assert_eq!(p["contentmatches"].as_u64(), Some(1));
+        assert_eq!(p["dataexposure"].as_bool(), Some(false));
+        assert_eq!(p["role"].as_str(), Some("Office documents"));
+    }
+
+    #[test]
+    fn non_sensitive_share_is_flagged_false() {
+        // No markers pushed → not sensitive; all count/flag keys still present and zero/false.
+        let g = build(&results(vec![acl("DEMO\\Alice", "Read", None, true)]));
+        let p = share_props(&g);
+        assert_eq!(p["sensitive"].as_bool(), Some(false));
+        assert_eq!(p["interestingfiles"].as_u64(), Some(0));
+        assert_eq!(p["secretcount"].as_u64(), Some(0));
+        assert_eq!(p["contentmatches"].as_u64(), Some(0));
+        assert_eq!(p["dataexposure"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn data_exposure_finding_sets_flag() {
+        let mut r = results(vec![acl("Everyone", "Read", None, true)]);
+        r.findings.push(data_exposure_finding("Finance"));
+        let g = build(&r);
+        let p = share_props(&g);
+        assert_eq!(p["dataexposure"].as_bool(), Some(true));
+        assert_eq!(p["sensitive"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn excluded_share_is_never_sensitive() {
+        // SYSVOL is excluded: even with an interesting file it is never flagged sensitive, but the
+        // raw count is still reported.
+        let mut r = results_named("SYSVOL", vec![acl("Everyone", "Read", None, true)]);
+        mark_sensitive(&mut r, "SYSVOL");
+        let g = build(&r);
+        let p = share_props(&g);
+        assert_eq!(p["sensitive"].as_bool(), Some(false));
+        assert_eq!(p["interestingfiles"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn broad_group_edge_to_sensitive_share() {
+        let mut r = results(vec![acl("Everyone", "Read", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        let g = build(&r);
+        let e = edge_of(&g, EDGE_CANREAD);
+        assert_eq!(e.properties["via"].as_str(), Some("broad-group"));
+        assert_eq!(e.properties["sensitive"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn direct_trustee_edge_is_direct_ace() {
+        let mut r = results(vec![acl("DEMO\\Alice", "Read", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        let g = build(&r);
+        let e = edge_of(&g, EDGE_CANREAD);
+        assert_eq!(e.properties["via"].as_str(), Some("direct-ace"));
+        assert_eq!(e.properties["sensitive"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn broad_by_sid_and_non_sensitive_edge() {
+        // Domain Users SID (RID 513) is broad even with an opaque identity; the share has no
+        // markers so the edge's `sensitive` is false.
+        let g = build(&results(vec![acl(
+            "S-1-5-21-1-2-3-513",
+            "Read",
+            Some("S-1-5-21-1-2-3-513"),
+            true,
+        )]));
+        let e = edge_of(&g, EDGE_CANREAD);
+        assert_eq!(e.properties["via"].as_str(), Some("broad-group"));
+        assert_eq!(e.properties["sensitive"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn write_edge_carries_same_props() {
+        // Full Control → both CanRead and CanWrite edges, with identical via/sensitive props.
+        let mut r = results(vec![acl("Everyone", "Full Control", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        let g = build(&r);
+        let re = edge_of(&g, EDGE_CANREAD);
+        let we = edge_of(&g, EDGE_CANWRITE);
+        assert_eq!(re.properties["via"], we.properties["via"]);
+        assert_eq!(re.properties["sensitive"], we.properties["sensitive"]);
+        assert_eq!(we.properties["via"].as_str(), Some("broad-group"));
+        assert_eq!(we.properties["sensitive"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn hosts_edge_has_no_properties() {
+        let mut r = results(vec![acl("Everyone", "Read", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        let g = build(&r);
+        let e = edge_of(&g, EDGE_HOSTS);
+        assert!(
+            e.properties.is_empty(),
+            "HostsShare edge must stay property-free"
+        );
+    }
+
+    #[test]
+    fn edges_are_sorted_and_output_is_stable() {
+        // Two shares supplied in reverse name order must still yield edges sorted by
+        // (start, end, kind), and two independent builds must serialize identically.
+        let build_two = || {
+            let mut r = ScanResults {
+                computers: vec![Computer::new("FS01")],
+                shares: vec![
+                    Share {
+                        computer: "FS01".into(),
+                        name: "Zeta".into(),
+                        path: Some("C:\\Zeta".into()),
+                        remark: None,
+                        acls: vec![acl("Everyone", "Read", None, true)],
+                    },
+                    Share {
+                        computer: "FS01".into(),
+                        name: "Alpha".into(),
+                        path: Some("C:\\Alpha".into()),
+                        remark: None,
+                        acls: vec![acl("Everyone", "Read", None, true)],
+                    },
+                ],
+                ..Default::default()
+            };
+            mark_sensitive(&mut r, "Zeta");
+            mark_sensitive(&mut r, "Alpha");
+            build(&r)
+        };
+        let g = build_two();
+        let triples: Vec<(&str, &str, &str)> = g
+            .graph
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.start.value.as_str(),
+                    e.end.value.as_str(),
+                    e.kind.as_str(),
+                )
+            })
+            .collect();
+        let mut sorted = triples.clone();
+        sorted.sort();
+        assert_eq!(
+            triples, sorted,
+            "edges must be sorted by (start, end, kind)"
+        );
+
+        let a = serde_json::to_string(&build_two()).unwrap();
+        let b = serde_json::to_string(&build_two()).unwrap();
+        assert_eq!(a, b, "two builds over the same scan must be byte-identical");
+    }
+
+    #[test]
+    fn no_secret_values_in_graph() {
+        // The export must carry counts/classifications only — never secret material.
+        let mut r = results(vec![acl("Everyone", "Full Control", None, true)]);
+        mark_sensitive(&mut r, "Finance");
+        r.findings.push(data_exposure_finding("Finance"));
+        let g = build(&r);
+        let raw = serde_json::to_string(&g).unwrap();
+        for needle in [
+            SENTINEL_SECRET,
+            SENTINEL_USER,
+            SENTINEL_KIND,
+            SENTINEL_REASON,
+            SENTINEL_FILE,
+        ] {
+            assert!(
+                !raw.contains(needle),
+                "graph must not leak sensitive material: found {needle}"
+            );
         }
     }
 
