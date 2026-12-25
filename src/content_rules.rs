@@ -24,14 +24,16 @@ fn scan_one(rs: &RuleSet, f: &FileEntry, max_file: u64) -> Vec<ContentMatch> {
         return Vec::new();
     }
     let name = base_name(&f.unc_path);
+    let is_doc = sm_secrets::documents::is_document(name);
 
-    // Resolve bytes: prefer in-session content; else read from disk only when a content rule wants
-    // this file and it is within the cap; else scan with no bytes (metadata-only rules still fire).
+    // Resolve bytes: prefer in-session content; else read from disk when a content rule wants this
+    // file OR it is an extractable document, within the size cap; else no bytes (metadata rules
+    // still fire).
     let from_disk;
     let bytes: &[u8] = match f.content.as_deref() {
         Some(b) => b,
         None => {
-            if f.size <= max_file && rs.wants_bytes(name, &f.unc_path) {
+            if f.size <= max_file && (is_doc || rs.wants_bytes(name, &f.unc_path)) {
                 from_disk = fs::read(&f.unc_path).unwrap_or_default();
                 &from_disk
             } else {
@@ -40,7 +42,24 @@ fn scan_one(rs: &RuleSet, f: &FileEntry, max_file: u64) -> Vec<ContentMatch> {
         }
     };
 
-    rs.scan(name, &f.unc_path, bytes)
+    // For a document, metadata rules match on the real name while content rules run over the
+    // EXTRACTED text (scanning the raw binary as text would be noise); otherwise scan the bytes.
+    let mut matches = if is_doc {
+        let mut m = rs.scan(name, &f.unc_path, &[]);
+        if let Some(text) = sm_secrets::documents::extract_text(name, bytes) {
+            let virtual_name = format!("{name}.txt");
+            m.extend(rs.scan(&virtual_name, &f.unc_path, text.as_bytes()));
+        }
+        m
+    } else {
+        rs.scan(name, &f.unc_path, bytes)
+    };
+
+    // A document can hit the same rule via both its name and its extracted text; keep one per rule.
+    let mut seen = std::collections::BTreeSet::new();
+    matches.retain(|m| seen.insert(m.rule_id.clone()));
+
+    matches
         .into_iter()
         .map(|m| ContentMatch {
             computer: f.computer.clone(),
@@ -113,6 +132,23 @@ mod tests {
         let mut f = entry("secret.pfx", None);
         f.is_dir = true;
         assert!(scan_one(&rs, &f, DEFAULT_MAX_RULE_FILE).is_empty());
+    }
+
+    #[test]
+    fn content_rule_fires_on_extracted_pdf_text() {
+        // A tiny uncompressed PDF whose text contains a private-key marker — the content rule must
+        // fire on the EXTRACTED text, not the raw bytes.
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n4 0 obj\n<< /Length 60 >>\nstream\n");
+        pdf.extend_from_slice(b"BT (-----BEGIN RSA PRIVATE KEY----- leaked) Tj ET");
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        let rs = RuleSet::builtin();
+        let f = entry("leak.pdf", Some(&pdf));
+        let m = scan_one(&rs, &f, DEFAULT_MAX_RULE_FILE);
+        assert!(
+            m.iter().any(|m| m.rule_id == "private-key-block"),
+            "expected private-key rule from PDF text, got {m:?}"
+        );
     }
 
     #[test]

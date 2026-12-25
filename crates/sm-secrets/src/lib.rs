@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod documents;
 pub mod dpapi;
 pub mod parsers;
 pub mod rules;
