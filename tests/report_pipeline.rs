@@ -4,8 +4,8 @@
 //! No network, no credentials — exercises the whole reporting surface hermetically.
 
 use overshared::model::{
-    AccessType, Computer, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding, Share,
-    ShareAcl,
+    AccessType, Computer, ContentMatch, FileEntry, Finding, RiskLevel, ScanResults, SecretFinding,
+    Share, ShareAcl,
 };
 use overshared::report;
 
@@ -76,6 +76,15 @@ fn sample_results() -> ScanResults {
         files: vec![file],
         findings: vec![finding],
         secrets: vec![secret],
+        content_matches: vec![ContentMatch {
+            computer: "FS01".into(),
+            share_name: "Finance".into(),
+            relative_path: "\\notes.txt".into(),
+            unc_path: "\\\\FS01\\Finance\\notes.txt".into(),
+            rule_id: "password-assignment".into(),
+            severity: "medium".into(),
+            reason: "contains 'password='".into(),
+        }],
         started: "2026-12-03 10:00:00".into(),
         finished: "2026-12-03 10:00:05".into(),
     }
@@ -105,6 +114,7 @@ fn write_all_emits_every_modern_output() {
         "interesting-files.csv",
         "findings.csv",
         "secrets.csv",
+        "content-matches.csv",
         "insights-summary.csv",
         "insights-rollups.csv",
         "results.json",
@@ -132,6 +142,16 @@ fn write_all_emits_every_modern_output() {
         "exposure view present"
     );
     assert!(html.contains("Certificate / key"), "file category present");
+    // Content-rule matches surface in the dashboard and results.json.
+    assert!(
+        html.contains("Content Rules (1)"),
+        "content-rules tab present"
+    );
+    assert!(
+        html.contains("password-assignment"),
+        "content rule id rendered"
+    );
+    assert_eq!(v["content_matches"].as_array().unwrap().len(), 1);
 
     // ShareGraph relationship graph is rendered from the findings.
     assert!(html.contains("Share graph"), "share graph section present");

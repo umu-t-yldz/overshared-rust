@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use overshared::analysis::{self, AnalysisConfig};
 use overshared::cli::Cli;
+use overshared::content_rules;
 use overshared::crawl;
 use overshared::diff;
 use overshared::discovery;
@@ -125,6 +126,38 @@ fn main() -> anyhow::Result<()> {
     findings.extend(data_exp);
     info!("{} finding(s)", findings.len());
 
+    // 4b. Content-rule hunting beside the typed parsers (roadmap M-v2.2): built-in rules plus an
+    // optional user TOML ruleset (`--rules`), skippable with `--no-content-rules`.
+    let content_matches = if cli.no_content_rules {
+        Vec::new()
+    } else {
+        let mut ruleset = sm_secrets::rules::RuleSet::builtin();
+        if let Some(path) = cli.rules.as_deref() {
+            match std::fs::read_to_string(path) {
+                Ok(text) => match sm_secrets::rules::RuleSet::from_toml(&text) {
+                    Ok(user) => {
+                        let n = user.len();
+                        ruleset.merge(user);
+                        info!("loaded {n} content rule(s) from {}", path.display());
+                    }
+                    Err(e) => warn!("ignoring --rules {}: {e}", path.display()),
+                },
+                Err(e) => warn!("reading --rules {}: {e}", path.display()),
+            }
+        }
+        let matches = pool.install(|| {
+            content_rules::scan_files(&files, &ruleset, content_rules::DEFAULT_MAX_RULE_FILE)
+        });
+        if !matches.is_empty() {
+            info!(
+                "{} content-rule match(es) from {} rule(s)",
+                matches.len(),
+                ruleset.len()
+            );
+        }
+        matches
+    };
+
     // 5. Report.
     let results = ScanResults {
         domain: cli.domain.clone(),
@@ -133,6 +166,7 @@ fn main() -> anyhow::Result<()> {
         files,
         findings,
         secrets,
+        content_matches,
         started,
         finished: now(),
     };

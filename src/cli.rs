@@ -148,6 +148,17 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub no_secrets: bool,
 
+    /// Load additional content-hunting rules from this TOML file, merged with the built-in ruleset
+    /// (M-v2.2). Each `[[rule]]` has an `id`, `severity` (high/medium/low/info), and any of
+    /// `extensions`/`name_any`/`path_any`/`content_any`/`content_all`/`min_entropy`. Matches are
+    /// written to `content-matches.csv`.
+    #[arg(long, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
+
+    /// Disable the content-rule engine (built-in + `--rules`); only the typed secret parsers run.
+    #[arg(long, default_value_t = false)]
+    pub no_content_rules: bool,
+
     /// Also crawl the admin/default shares (C$, ADMIN$) — only useful with admin credentials,
     /// and walks the whole OS drive, so it is off by default. IPC$ is still never crawled.
     #[arg(long, default_value_t = false)]
