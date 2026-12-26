@@ -179,8 +179,50 @@ Analysis/output: `--extra-trustees`, `--no-port-filter`, `--threads`, `--timeout
 enumeration phase is cached in `<file>` and, on the pure-Rust crawl path, the crawl + recovered
 secrets are cached in a sibling `<file>.crawl` — a fully-cached host is replayed with no
 re-authentication, and its secrets survive even though file content is never serialized),
-`--compat phs`, `--fail-on <none|read|write|high>` (exit 2 for CI gating), `-o/--output`.
+`--compat phs`, `--fail-on <none|read|write|high>` (exit 2 for CI gating), `-o/--output`,
+`--config <file>` (load a TOML scan profile — see below).
 See `overshared --help`.
+
+### Scan profiles (`--config`)
+
+`--config <file>` loads a TOML **scan profile**: non-secret tuning options kept out of the command
+line. Precedence is **explicit CLI arg > profile value > built-in default**, so a flag you pass
+always wins over the profile (even when it equals the default), and the profile wins over the
+built-in defaults. When `--config` is absent, behavior is byte-for-byte unchanged.
+
+One exception: a **boolean flag enabled by the profile cannot be disabled on the command line** —
+the boolean flags have no `--no-<flag>` negation, so once the profile sets one `true` there is no
+CLI switch to turn it back off for a single run. Edit the profile (or remove the key) to disable it.
+
+A profile is a single `[scan]` table whose kebab-case keys mirror the long flags:
+
+```toml
+[scan]
+threads = 100
+timeout-ms = 1500
+rate-limit = 20.0            # new SMB connections/sec (0 = unlimited)
+max-depth = 4
+max-files = 50000
+no-port-filter = false
+crawl-admin = true
+bloodhound = true
+fail-on = "high"             # none | read | write | high
+interesting-ext = ["dwg", "rvt"]          # array…
+interesting-name = "projectx,merger"      # …or a comma-string
+extra-trustees = ["Contractors", "Interns"]
+rules = "hunt-rules.toml"
+output = "scan-out"
+compat = "phs"
+```
+
+Profile-able keys: `threads`, `timeout-ms`, `rate-limit`, `max-depth`, `max-files`, `no-crawl`,
+`no-secrets`, `no-content-rules`, `no-port-filter`, `crawl-admin`, `pure`, `bloodhound`, `ldaps`,
+`ldap-insecure`, `fail-on`, `rules`, `output`, `interesting-ext`, `interesting-name`,
+`extra-trustees`, `compat`.
+
+A profile carries **no secrets or targets**: credential, target, and mode-switch keys (e.g.
+`username`, `password`, `nt-hash`, `dc`, `domain`, `target`, `local-path`, `kerberos`, `resume`,
+`config`) are rejected with a hard error, as are unknown keys and wrong value types.
 
 ### Outputs (in `--output`)
 

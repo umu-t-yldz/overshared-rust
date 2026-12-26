@@ -1,7 +1,7 @@
 //! overShared CLI entry point.
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use overshared::analysis::{self, AnalysisConfig};
 use overshared::cli::Cli;
+use overshared::config;
 use overshared::content_rules;
 use overshared::crawl;
 use overshared::diff;
@@ -34,9 +35,27 @@ fn main() -> anyhow::Result<()> {
         .format_timestamp(None)
         .init();
 
-    let cli = Cli::parse();
+    // Parse in two steps so the raw `ArgMatches` survives: `value_source` then tells us which flags
+    // the user set explicitly, which drives scan-profile precedence (explicit CLI > profile >
+    // default). `get_matches()` keeps the exact help/version/parse-error-exit behavior of `parse()`.
+    let matches = Cli::command().get_matches();
+    // Preserve `Cli::parse()`'s error behavior: on a clap error, format it and exit with clap's
+    // own status (2), not an anyhow Debug dump with exit 1. `clap::Error::exit` returns `!`.
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // Scan profile (`--config`): merge non-secret tuning options UNDER any explicit CLI flag. When
+    // `--config` is absent none of this runs and behavior is byte-for-byte unchanged.
+    if let Some(path) = cli.config.clone() {
+        let profile = config::load_profile(&path)?;
+        config::apply_profile(&mut cli, &profile, &|id| {
+            matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+        });
+    }
     // Reject invalid flag combinations (e.g. --domains-file mixed with single-target selectors or
-    // the realm-specific Kerberos flags) before doing any work.
+    // the realm-specific Kerberos flags). Every key validate() guards (--target/--host-file/
+    // --local-path/--domain/--dc/--base-dn/--kerberos/--ticket/--aes-key/--domains-file) is in
+    // EXCLUDED_KEYS, so the profile-able keys are orthogonal to these checks: the merge-then-validate
+    // ordering is harmless, not load-bearing. The real guarantee that a profile can never touch a
+    // selector or credential is EXCLUDED_KEYS in config.rs, which rejects those keys outright.
     cli.validate()?;
 
     // Kerberoasting is a distinct mode: enumerate SPN accounts, roast them, write the hashes, done.

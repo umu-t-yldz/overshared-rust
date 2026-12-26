@@ -47,7 +47,7 @@ Overall  [�����������������۰�]  100%   (pur
 - [ ] local folder rename shareMapper to overShared (fresh session)
 - [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
 - [ ] scan-diff HTML dashboard view
-- [ ] TOML scan-profile config
+- [x] TOML scan-profile config — `--config <file>` loads a `[scan]` TOML profile of non-secret tuning options (explicit CLI > profile > default, via clap `ValueSource`; credential/target/mode keys rejected); `src/config.rs`
 
 ## M1 - Usable in a real engagement  `[�����۰�������������] 30%`
 
