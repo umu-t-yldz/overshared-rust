@@ -181,6 +181,294 @@ fn render_reachability(reach: &super::reachability::Reachability) -> String {
     rows
 }
 
+/// Render the Scan Diff tab (roadmap C1 dashboard surface): the share-exposure drift between the
+/// `--diff` baseline and the current scan, as one change-log table. Returns `(tab-button,
+/// tab-panel)`; `None` (no baseline supplied) yields two empty strings so the report is
+/// byte-for-byte unchanged when no diff was requested. The panel is structurally incapable of
+/// leaking a secret VALUE: [`crate::diff::SecretRef`] carries only location + kind, and this
+/// renderer never touches `r.secrets`.
+fn render_scan_diff(diff: Option<&crate::diff::ScanDiff>) -> (String, String) {
+    let Some(d) = diff else {
+        return (String::new(), String::new());
+    };
+
+    let total = d.added_hosts.len()
+        + d.removed_hosts.len()
+        + d.added_shares.len()
+        + d.removed_shares.len()
+        + d.added_acls.len()
+        + d.removed_acls.len()
+        + d.added_findings.len()
+        + d.removed_findings.len()
+        + d.added_secrets.len()
+        + d.removed_secrets.len();
+
+    // The button carries its own leading "\n    " so a `Some` renders as a clean new tab button and
+    // a `None` (empty string) adds nothing where it is injected.
+    let btn = format!(
+        "\n    <button class=\"tabbtn\" id=\"btn-diff\" onclick=\"smTab('diff')\">Scan Diff ({total})</button>"
+    );
+
+    // One change-log <tr>. A tiny struct (not a long argument list) keeps clippy::too_many_arguments
+    // quiet. `computer`/`share`/`subject` are raw text escaped here; `detail` is caller-built inner
+    // HTML (already escaped, may carry a fixed badge). Badge class literals are chosen by match and
+    // never interpolate data into an attribute.
+    struct Row<'a> {
+        added: bool,
+        category: &'a str,
+        computer: &'a str,
+        share: &'a str,
+        subject: &'a str,
+        subject_mono: bool,
+        detail: &'a str,
+    }
+    fn render_row(out: &mut String, r: &Row) {
+        let change = if r.added {
+            "<span class=\"badge write\">added</span>"
+        } else {
+            "<span class=\"badge plain\">removed</span>"
+        };
+        let subject_cls = if r.subject_mono {
+            " class=\"mono\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "<tr><td>{change}</td><td>{cat}</td><td>{computer}</td><td>{share}</td>\
+             <td{subject_cls}>{subject}</td><td>{detail}</td></tr>",
+            change = change,
+            cat = esc(r.category),
+            computer = esc(r.computer),
+            share = esc(r.share),
+            subject_cls = subject_cls,
+            subject = esc(r.subject),
+            detail = r.detail,
+        );
+    }
+    // Findings order most-severe-first; this rank matches the Findings tab's own ordering.
+    fn finding_rank(risk: &str) -> u8 {
+        match risk {
+            "High Risk" => 0,
+            "Excessive Write" => 1,
+            "Excessive Read" => 2,
+            _ => 3,
+        }
+    }
+    fn finding_badge(risk: &str) -> &'static str {
+        match risk {
+            "High Risk" => "high",
+            "Excessive Write" => "write",
+            "Excessive Read" => "read",
+            _ => "enc",
+        }
+    }
+
+    let mut rows = String::new();
+    for h in &d.added_hosts {
+        render_row(
+            &mut rows,
+            &Row {
+                added: true,
+                category: "Host",
+                computer: h,
+                share: "",
+                subject: "",
+                subject_mono: false,
+                detail: "",
+            },
+        );
+    }
+    for h in &d.removed_hosts {
+        render_row(
+            &mut rows,
+            &Row {
+                added: false,
+                category: "Host",
+                computer: h,
+                share: "",
+                subject: "",
+                subject_mono: false,
+                detail: "",
+            },
+        );
+    }
+    for s in &d.added_shares {
+        render_row(
+            &mut rows,
+            &Row {
+                added: true,
+                category: "Share",
+                computer: &s.computer,
+                share: &s.share,
+                subject: "",
+                subject_mono: false,
+                detail: "",
+            },
+        );
+    }
+    for s in &d.removed_shares {
+        render_row(
+            &mut rows,
+            &Row {
+                added: false,
+                category: "Share",
+                computer: &s.computer,
+                share: &s.share,
+                subject: "",
+                subject_mono: false,
+                detail: "",
+            },
+        );
+    }
+    let acl_detail = |a: &crate::diff::AclRef| {
+        let cls = if a.access == "Deny" { "enc" } else { "plain" };
+        format!(
+            "{} <span class=\"badge {}\">{}</span>",
+            esc(&a.permissions),
+            cls,
+            esc(&a.access)
+        )
+    };
+    for a in &d.added_acls {
+        let detail = acl_detail(a);
+        render_row(
+            &mut rows,
+            &Row {
+                added: true,
+                category: "ACE",
+                computer: &a.computer,
+                share: &a.share,
+                subject: &a.identity,
+                subject_mono: false,
+                detail: &detail,
+            },
+        );
+    }
+    for a in &d.removed_acls {
+        let detail = acl_detail(a);
+        render_row(
+            &mut rows,
+            &Row {
+                added: false,
+                category: "ACE",
+                computer: &a.computer,
+                share: &a.share,
+                subject: &a.identity,
+                subject_mono: false,
+                detail: &detail,
+            },
+        );
+    }
+    let finding_detail = |f: &crate::diff::FindingRef| {
+        format!(
+            "<span class=\"badge {}\">{}</span> {}",
+            finding_badge(&f.risk),
+            esc(&f.risk),
+            esc(&f.reason)
+        )
+    };
+    let mut added_findings: Vec<&crate::diff::FindingRef> = d.added_findings.iter().collect();
+    added_findings.sort_by_key(|f| finding_rank(&f.risk));
+    for f in added_findings {
+        let detail = finding_detail(f);
+        render_row(
+            &mut rows,
+            &Row {
+                added: true,
+                category: "Finding",
+                computer: &f.computer,
+                share: &f.share,
+                subject: &f.identity,
+                subject_mono: false,
+                detail: &detail,
+            },
+        );
+    }
+    let mut removed_findings: Vec<&crate::diff::FindingRef> = d.removed_findings.iter().collect();
+    removed_findings.sort_by_key(|f| finding_rank(&f.risk));
+    for f in removed_findings {
+        let detail = finding_detail(f);
+        render_row(
+            &mut rows,
+            &Row {
+                added: false,
+                category: "Finding",
+                computer: &f.computer,
+                share: &f.share,
+                subject: &f.identity,
+                subject_mono: false,
+                detail: &detail,
+            },
+        );
+    }
+    for s in &d.added_secrets {
+        let detail = esc(&s.kind);
+        render_row(
+            &mut rows,
+            &Row {
+                added: true,
+                category: "Secret",
+                computer: &s.computer,
+                share: &s.share,
+                subject: &s.path,
+                subject_mono: true,
+                detail: &detail,
+            },
+        );
+    }
+    for s in &d.removed_secrets {
+        let detail = esc(&s.kind);
+        render_row(
+            &mut rows,
+            &Row {
+                added: false,
+                category: "Secret",
+                computer: &s.computer,
+                share: &s.share,
+                subject: &s.path,
+                subject_mono: true,
+                detail: &detail,
+            },
+        );
+    }
+
+    let counts = format!(
+        "Hosts <span class=\"badge write\">+{}</span> <span class=\"badge plain\">-{}</span> \
+         &middot; Shares <span class=\"badge write\">+{}</span> <span class=\"badge plain\">-{}</span> \
+         &middot; ACEs <span class=\"badge write\">+{}</span> <span class=\"badge plain\">-{}</span> \
+         &middot; Findings <span class=\"badge write\">+{}</span> <span class=\"badge plain\">-{}</span> \
+         &middot; Secrets <span class=\"badge write\">+{}</span> <span class=\"badge plain\">-{}</span>",
+        d.added_hosts.len(),
+        d.removed_hosts.len(),
+        d.added_shares.len(),
+        d.removed_shares.len(),
+        d.added_acls.len(),
+        d.removed_acls.len(),
+        d.added_findings.len(),
+        d.removed_findings.len(),
+        d.added_secrets.len(),
+        d.removed_secrets.len(),
+    );
+
+    let body = body_or_empty(rows, 6);
+    // Leading "\n\n  " mirrors the blank-line + two-space indent between tab panels, so a `Some`
+    // renders exactly like a hand-written panel and a `None` (empty string) changes nothing.
+    let panel = format!(
+        "\n\n  <div class=\"tabsec\" id=\"tab-diff\">\n    \
+         <p class=\"ghint\">Baseline finished {bf} &rarr; current finished {cf}. A permission change appears as a removed + added ACE pair.</p>\n    \
+         <p class=\"ghint\">{counts}</p>\n    \
+         <input class=\"search\" id=\"f-diff\" onkeyup=\"smFilter('diff')\" placeholder=\"Filter scan diff...\">\n    \
+         <table class=\"data\"><thead><tr><th>Change</th><th>Category</th><th>Computer</th><th>Share</th><th>Subject</th><th>Detail</th></tr></thead>\n    <tbody>{body}</tbody></table>\n  </div>",
+        bf = esc(&d.baseline_finished),
+        cf = esc(&d.current_finished),
+        counts = counts,
+        body = body,
+    );
+
+    (btn, panel)
+}
+
 /// A `<tbody>` row set, or a centered empty-state row spanning `cols` columns.
 fn body_or_empty(rows: String, cols: usize) -> String {
     if rows.is_empty() {
@@ -214,7 +502,12 @@ fn render_posture(ps: &crate::posture::PostureScore, ins: &Insights) -> String {
     )
 }
 
-pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Result<()> {
+pub fn write_report(
+    path: &Path,
+    r: &ScanResults,
+    ins: &Insights,
+    diff: Option<&crate::diff::ScanDiff>,
+) -> anyhow::Result<()> {
     let s = &ins.summary;
 
     // --- Findings table (most severe first: High > Write > Read) ---
@@ -350,6 +643,9 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     let remediation_block = render_remediation(ins);
     let graph_block = super::graph::render_sharegraph(&r.findings);
     let domain = esc(r.domain.as_deref().unwrap_or("(host list)"));
+    // Scan Diff tab (roadmap C1 surface): empty strings when no `--diff` baseline was supplied, so
+    // the generated HTML is byte-for-byte unchanged in that case.
+    let (diff_btn, diff_panel) = render_scan_diff(diff);
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -475,7 +771,7 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
     <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
     <button class="tabbtn" id="btn-reach" onclick="smTab('reach')">Reachability ({n_reach})</button>
-    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>
+    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>{diff_btn}
   </div>
 
   <div class="tabsec active" id="tab-findings">
@@ -518,7 +814,7 @@ pub fn write_report(path: &Path, r: &ScanResults, ins: &Insights) -> anyhow::Res
     <input class="search" id="f-computers" onkeyup="smFilter('computers')" placeholder="Filter computers...">
     <table class="data"><thead><tr><th>Name</th><th>DNS Hostname</th><th>Operating System</th><th>445 Open</th></tr></thead>
     <tbody>{computer_rows}</tbody></table>
-  </div>
+  </div>{diff_panel}
 </div>
 <footer>Generated by overShared &middot; scan started {started} &middot; finished {finished}</footer>
 <script>
@@ -582,6 +878,8 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         reach_rows = reach_rows,
         n_reach = n_reach,
         computer_rows = computer_rows,
+        diff_btn = diff_btn,
+        diff_panel = diff_panel,
         started = esc(&r.started),
         finished = esc(&r.finished),
     );
@@ -650,5 +948,112 @@ mod tests {
             RiskLevel::HighRisk,
         )];
         assert!(render_exposure(&findings).is_empty());
+    }
+
+    #[test]
+    fn scan_diff_absent_renders_nothing() {
+        let (btn, panel) = render_scan_diff(None);
+        assert!(btn.is_empty() && panel.is_empty());
+    }
+
+    #[test]
+    fn scan_diff_renders_counts_and_rows() {
+        use crate::diff::{AclRef, FindingRef, ScanDiff, ShareRef};
+        let d = ScanDiff {
+            removed_hosts: vec!["OLDHOST".into()],
+            added_shares: vec![ShareRef {
+                computer: "FS01".into(),
+                share: "New".into(),
+            }],
+            added_acls: vec![AclRef {
+                computer: "FS01".into(),
+                share: "New".into(),
+                identity: "Everyone".into(),
+                permissions: "Read".into(),
+                access: "Allow".into(),
+            }],
+            added_findings: vec![FindingRef {
+                computer: "FS01".into(),
+                share: "New".into(),
+                identity: "Everyone".into(),
+                risk: "High Risk".into(),
+                reason: "broad".into(),
+            }],
+            ..Default::default()
+        };
+        let (btn, panel) = render_scan_diff(Some(&d));
+        assert!(btn.contains("Scan Diff (4)"), "button count: {btn}");
+        assert!(panel.contains("id=\"tab-diff\""));
+        assert!(panel.contains("id=\"f-diff\""));
+        assert!(panel.contains("badge write\">added"));
+        assert!(panel.contains("badge plain\">removed"));
+        assert!(panel.contains("badge high"));
+    }
+
+    #[test]
+    fn scan_diff_escapes_dynamic_strings() {
+        use crate::diff::{AclRef, ScanDiff, ShareRef};
+        let d = ScanDiff {
+            added_shares: vec![ShareRef {
+                computer: "FS01".into(),
+                share: "<script>alert(1)</script>".into(),
+            }],
+            added_acls: vec![AclRef {
+                computer: "FS01".into(),
+                share: "data".into(),
+                identity: "a\"b&c".into(),
+                permissions: "Read".into(),
+                access: "Allow".into(),
+            }],
+            ..Default::default()
+        };
+        let (_btn, panel) = render_scan_diff(Some(&d));
+        assert!(panel.contains("&lt;script&gt;"), "share name escaped");
+        assert!(panel.contains("a&quot;b&amp;c"), "identity escaped");
+        assert!(!panel.contains("<script>alert"), "no raw script injected");
+    }
+
+    #[test]
+    fn scan_diff_secret_rows_carry_location_and_kind_only() {
+        use crate::diff::{ScanDiff, SecretRef};
+        let d = ScanDiff {
+            added_secrets: vec![SecretRef {
+                computer: "FS01".into(),
+                share: "Finance".into(),
+                path: "\\conf\\app.config".into(),
+                kind: "connection-string".into(),
+                username: Some("svc_sql".into()),
+            }],
+            ..Default::default()
+        };
+        let (_btn, panel) = render_scan_diff(Some(&d));
+        assert!(panel.contains("app.config"), "secret path present");
+        assert!(panel.contains("connection-string"), "secret kind present");
+        assert!(
+            !panel.contains("svc_sql"),
+            "username must not leak into the diff panel"
+        );
+    }
+
+    #[test]
+    fn scan_diff_findings_ordered_by_risk() {
+        use crate::diff::{FindingRef, ScanDiff};
+        let mk = |risk: &str| FindingRef {
+            computer: "FS01".into(),
+            share: "Finance".into(),
+            identity: "Everyone".into(),
+            risk: risk.into(),
+            reason: "broad".into(),
+        };
+        let d = ScanDiff {
+            added_findings: vec![mk("Excessive Read"), mk("High Risk")],
+            ..Default::default()
+        };
+        let (_btn, panel) = render_scan_diff(Some(&d));
+        let hi = panel.find("High Risk").expect("high risk present");
+        let rd = panel
+            .find("Excessive Read")
+            .expect("excessive read present");
+        assert!(hi < rd, "high-risk finding must sort before excessive-read");
     }
 }

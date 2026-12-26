@@ -238,7 +238,14 @@ fn main() -> anyhow::Result<()> {
     // and the exec summary (the O(n) insight/fingerprint pass must not run more than once).
     let insights = insights::compute(&results);
 
-    report::write_all(&cli.output, &results, &insights).context("writing report")?;
+    // Compute the share-exposure drift once (when a baseline was loaded) and reuse it for both the
+    // HTML dashboard's Scan Diff tab and the scan-diff.{json,csv} artifacts below.
+    let scan_diff = diff_baseline
+        .as_ref()
+        .map(|base| diff::diff(base, &results));
+
+    report::write_all(&cli.output, &results, &insights, scan_diff.as_ref())
+        .context("writing report")?;
 
     // Optional legacy-compatible export.
     match cli.compat.as_deref() {
@@ -281,9 +288,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Optional drift diff against the previously-loaded baseline. The baseline was already loaded
-    // above (a missing one is reported there); an error here is a genuine write failure, not a skip.
-    if let Some(base) = &diff_baseline {
-        if let Err(e) = run_scan_diff(base, &cli.output, &results) {
+    // above (a missing one is reported there) and the diff computed once before `write_all`; an
+    // error here is a genuine write failure, not a skip.
+    if let Some(d) = &scan_diff {
+        if let Err(e) = run_scan_diff(d, &cli.output) {
             warn!("writing scan diff failed: {e:#}");
         }
     }
@@ -341,17 +349,11 @@ fn print_risk_summary(r: &ScanResults) {
     }
 }
 
-/// Compute and persist a share-exposure drift diff of the current scan against a pre-loaded
-/// baseline (read before `write_all`, so pointing `--diff` at the `--output` dir is safe). Writes
-/// `scan-diff.json` + `scan-diff.csv` into `output` and prints a one-line summary.
-fn run_scan_diff(
-    base: &ScanResults,
-    output: &std::path::Path,
-    results: &ScanResults,
-) -> anyhow::Result<()> {
+/// Persist a precomputed share-exposure drift diff of the current scan against the baseline (the
+/// diff is computed once in `main`, before `write_all`, so pointing `--diff` at the `--output` dir
+/// is safe). Writes `scan-diff.json` + `scan-diff.csv` into `output` and prints a one-line summary.
+fn run_scan_diff(d: &diff::ScanDiff, output: &std::path::Path) -> anyhow::Result<()> {
     use std::io::Write;
-
-    let d = diff::diff(base, results);
 
     let json_path = output.join("scan-diff.json");
     let jf = std::fs::File::create(&json_path)
@@ -373,7 +375,7 @@ fn run_scan_diff(
 
     println!("{}", d.summary_line());
     if d.is_unchanged() {
-        println!("No share-exposure drift since {}.", base.finished);
+        println!("No share-exposure drift since {}.", d.baseline_finished);
     } else {
         info!("wrote scan diff to {}", json_path.display());
     }
