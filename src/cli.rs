@@ -240,7 +240,8 @@ pub struct Cli {
     /// Diff this scan against a previous run to surface share-exposure drift: new/removed shares,
     /// ACE changes, and newly-exposed or remediated findings/secrets. Give a prior run's
     /// `results.json` or its output directory. Writes `scan-diff.json` + `scan-diff.csv` into the
-    /// output directory and prints a one-line summary. A missing baseline is skipped (not an error).
+    /// output directory, adds a Scan Diff tab to the HTML dashboard, and prints a one-line summary.
+    /// A missing baseline is skipped (not an error).
     #[arg(long, value_name = "PATH")]
     pub diff: Option<PathBuf>,
 }

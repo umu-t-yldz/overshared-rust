@@ -190,7 +190,7 @@ fn main() {
 
     let dir = std::path::Path::new(&out);
     let insights = overshared::insights::compute(&results);
-    report::write_all(dir, &results, &insights).expect("write report");
+    report::write_all(dir, &results, &insights, None).expect("write report");
     println!(
         "wrote sample dashboard to {}",
         dir.join("OverSharedReport.html").display()

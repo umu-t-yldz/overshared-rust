@@ -105,7 +105,7 @@ fn write_all_emits_every_modern_output() {
     let dir = unique_dir("modern");
     let r = sample_results();
     let insights = overshared::insights::compute(&r);
-    report::write_all(&dir, &r, &insights).expect("write_all");
+    report::write_all(&dir, &r, &insights, None).expect("write_all");
 
     for f in [
         "computers.csv",
@@ -199,7 +199,7 @@ fn csv_preserves_secret_value_but_sanitizes_identity() {
     // An ACE trustee that begins with '=' — must be defused.
     r.shares[0].acls[0].identity = "=cmd|'/c calc'!A1".into();
     let insights = overshared::insights::compute(&r);
-    report::write_all(&dir, &r, &insights).expect("write_all");
+    report::write_all(&dir, &r, &insights, None).expect("write_all");
 
     let secrets = std::fs::read_to_string(dir.join("secrets.csv")).unwrap();
     assert!(
@@ -211,6 +211,133 @@ fn csv_preserves_secret_value_but_sanitizes_identity() {
     assert!(
         acls.contains("'=cmd|'/c calc'!A1") || acls.contains("\"'=cmd|'/c calc'!A1\""),
         "formula-leading identity must be prefixed with a quote: {acls}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_all_without_diff_has_no_scan_diff_tab() {
+    // No `--diff` baseline -> no Scan Diff tab (button, panel, or label) anywhere in the report.
+    let dir = unique_dir("nodiff");
+    let r = sample_results();
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights, None).expect("write_all");
+
+    let html = std::fs::read_to_string(dir.join("OverSharedReport.html")).unwrap();
+    assert!(!html.contains("id=\"btn-diff\""), "no scan-diff tab button");
+    assert!(!html.contains("id=\"tab-diff\""), "no scan-diff panel");
+    assert!(!html.contains("Scan Diff"), "no scan-diff label");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_all_with_diff_renders_scan_diff_tab() {
+    // A baseline that drifts in every category renders a populated Scan Diff tab, and the panel
+    // never carries a secret VALUE.
+    let dir = unique_dir("withdiff");
+    let r = sample_results();
+
+    // Baseline = current, mutated so every category drifts.
+    let mut base = sample_results();
+    // A host present only in the baseline -> removed host.
+    let mut old = Computer::new("OLDHOST");
+    old.reachable_445 = true;
+    base.computers.push(old);
+    // A share present only in the baseline -> removed share.
+    base.shares.push(Share {
+        computer: "OLDHOST".into(),
+        name: "Legacy".into(),
+        path: None,
+        remark: None,
+        acls: vec![],
+    });
+    // The Finance ACE had broader permissions in the baseline -> a removed + added ACE pair.
+    base.shares[0].acls[0].permissions = "Full Control".into();
+    // No findings in the baseline -> the current Excessive Read finding is "added".
+    base.findings.clear();
+    // A secret present only in the baseline -> removed secret (location + kind only in the diff).
+    base.secrets.push(SecretFinding {
+        computer: "FS01".into(),
+        share_name: "Finance".into(),
+        relative_path: "\\old\\web.config".into(),
+        unc_path: "\\\\FS01\\Finance\\old\\web.config".into(),
+        kind: "connection-string".into(),
+        username: Some("svc_app".into()),
+        secret: Some("Baseline-Only-S3cret!".into()),
+        note: None,
+        decrypted: true,
+    });
+
+    let d = overshared::diff::diff(&base, &r);
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights, Some(&d)).expect("write_all");
+
+    let html = std::fs::read_to_string(dir.join("OverSharedReport.html")).unwrap();
+    for needle in [
+        "id=\"btn-diff\"",
+        "id=\"tab-diff\"",
+        "Scan Diff (",
+        "OLDHOST",
+        "Legacy",
+        "connection-string",
+        "web.config",
+        "Excessive Read",
+    ] {
+        assert!(html.contains(needle), "scan-diff tab missing {needle}");
+    }
+    // The baseline-only secret VALUE lives only in `base` (never written) and the diff carries no
+    // secret values, so it must appear nowhere in the report.
+    assert!(
+        !html.contains("Baseline-Only-S3cret!"),
+        "baseline secret value must never reach the report"
+    );
+    // The diff panel must not carry the current secret's VALUE either (the gpp secret is unchanged,
+    // so it is not in the diff at all); it still appears in the Secrets tab elsewhere in the doc.
+    let start = html.find("id=\"tab-diff\"").expect("diff panel present");
+    let end = html.find("<footer").expect("footer present");
+    let panel = &html[start..end];
+    assert!(
+        !panel.contains("Local*P4ssword!"),
+        "diff panel must not contain a secret value"
+    );
+    assert!(
+        html.contains("Local*P4ssword!"),
+        "the Secrets tab still shows the secret value"
+    );
+    // write_all must NOT write the scan-diff.{json,csv} artifacts (that stays in main).
+    assert!(
+        !dir.join("scan-diff.json").exists(),
+        "write_all must not write scan-diff.json"
+    );
+    assert!(
+        !dir.join("scan-diff.csv").exists(),
+        "write_all must not write scan-diff.csv"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_all_with_unchanged_diff_shows_empty_state() {
+    // A baseline identical to the current scan renders the tab with a zero count and an empty-state
+    // row in the panel.
+    let dir = unique_dir("unchangeddiff");
+    let r = sample_results();
+    let d = overshared::diff::diff(&r, &r);
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights, Some(&d)).expect("write_all");
+
+    let html = std::fs::read_to_string(dir.join("OverSharedReport.html")).unwrap();
+    assert!(html.contains("id=\"tab-diff\""), "scan-diff tab present");
+    assert!(html.contains("Scan Diff (0)"), "zero-drift count");
+    let start = html.find("id=\"tab-diff\"").expect("diff panel present");
+    let end = html.find("<footer").expect("footer present");
+    let panel = &html[start..end];
+    assert!(
+        panel.contains("Nothing to show"),
+        "empty-state row in the diff panel"
     );
 
     std::fs::remove_dir_all(&dir).ok();

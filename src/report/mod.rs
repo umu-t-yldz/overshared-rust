@@ -15,8 +15,16 @@ use std::path::Path;
 
 /// Write every output artifact into `dir` (created if missing). `insights` is computed once by the
 /// caller and threaded through (the report, the CSV rollups, and the posture score all share it),
-/// so the O(n) insight/fingerprint pass runs only once per scan.
-pub fn write_all(dir: &Path, results: &ScanResults, insights: &Insights) -> anyhow::Result<()> {
+/// so the O(n) insight/fingerprint pass runs only once per scan. `diff` is the precomputed
+/// share-exposure drift against the `--diff` baseline (or `None`); it is threaded to the HTML
+/// report so the dashboard can render a Scan Diff tab. `write_all` does NOT write the
+/// `scan-diff.{json,csv}` artifacts — that stays in `main`.
+pub fn write_all(
+    dir: &Path,
+    results: &ScanResults,
+    insights: &Insights,
+    diff: Option<&crate::diff::ScanDiff>,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     csvout::write_computers(&dir.join("computers.csv"), &results.computers)?;
     csvout::write_acls(&dir.join("share-acls.csv"), &results.shares)?;
@@ -31,7 +39,7 @@ pub fn write_all(dir: &Path, results: &ScanResults, insights: &Insights) -> anyh
     )?;
     csvout::write_insights_summary(&dir.join("insights-summary.csv"), insights)?;
     csvout::write_insights_rollups(&dir.join("insights-rollups.csv"), insights)?;
-    html::write_report(&dir.join("OverSharedReport.html"), results, insights)?;
+    html::write_report(&dir.join("OverSharedReport.html"), results, insights, diff)?;
     // Full structured dump for programmatic consumers (other tools / agents).
     write_json(&dir.join("results.json"), results)?;
     Ok(())
