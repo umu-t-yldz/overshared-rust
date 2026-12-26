@@ -138,6 +138,14 @@ pub struct Cli {
     #[arg(long, short = 'o', default_value = "overshared-output")]
     pub output: PathBuf,
 
+    /// Load non-secret scan-tuning options from a TOML scan profile. Explicit CLI args override
+    /// the profile; the profile overrides built-in defaults. EXCEPT: a boolean flag enabled by the
+    /// profile cannot be disabled on the command line (the flags have no `--no-<flag>` negation) —
+    /// edit the profile to turn it off. Carries NO credentials or targets (those keys are rejected).
+    /// See README for the key list.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
     /// Number of concurrent workers for port/share checks.
     #[arg(long, default_value_t = 50)]
     pub threads: usize,
