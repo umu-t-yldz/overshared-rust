@@ -3,7 +3,7 @@
 Living status for the build in `PLAN.md` / `DESIGN.md`. Updated as work lands.
 Legend: `[x]` done & tested � `[~]` in progress � `[ ]` not started
 
-**Last updated:** 2026-12-25
+**Last updated:** 2026-12-27
 
 ## Overall
 
@@ -39,14 +39,14 @@ Overall  [�����������������۰�]  100%   (pur
 
 | Milestone | Progress | Bar |
 |---|---|---|
-| **M6** optional / future backlog | 0% | open |
+| **M6** optional / future backlog | 43% | 3 of 7 done |
 
 - [ ] libsmbclient backend to full ACL parity (Linux)
 - [ ] containerized-Samba integration tests
 - [ ] LLM fingerprinting (optional llm feature)
 - [ ] local folder rename shareMapper to overShared (fresh session)
 - [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
-- [ ] scan-diff HTML dashboard view
+- [x] scan-diff HTML dashboard view — `--diff` drift rendered as a "Scan Diff" dashboard tab (added/removed hosts/shares/ACEs/findings/secrets; secrets show location+kind only, never values)
 - [x] TOML scan-profile config — `--config <file>` loads a `[scan]` TOML profile of non-secret tuning options (explicit CLI > profile > default, via clap `ValueSource`; credential/target/mode keys rejected); `src/config.rs`
 
 ## M1 - Usable in a real engagement  `[�����۰�������������] 30%`
