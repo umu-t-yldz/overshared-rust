@@ -420,3 +420,55 @@ fn bloodhound_export_carries_sensitivity_signal() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn bloodhound_export_writes_custom_node_styling() {
+    // With the OpenGraph export, write_bloodhound also emits the companion custom-node styling file
+    // (the POST /api/v2/custom-nodes body), it carries no secret values, and bloodhound.json's shape
+    // is unchanged.
+    let dir = unique_dir("bhstyle");
+    report::write_bloodhound(&dir, &sample_results()).expect("write_bloodhound");
+
+    // The styling file exists and parses as JSON.
+    let raw = std::fs::read_to_string(dir.join("bloodhound-custom-nodes.json"))
+        .expect("bloodhound-custom-nodes.json written");
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).expect("bloodhound-custom-nodes.json parses");
+
+    // Entries for the three custom OverShared node kinds, each a font-awesome icon.
+    let types = &v["custom_types"];
+    for kind in ["OverSharedComputer", "OverSharedShare", "OverSharedTrustee"] {
+        assert!(types[kind].is_object(), "styling entry for {kind}");
+        assert_eq!(
+            types[kind]["icon"]["type"], "font-awesome",
+            "{kind} icon.type"
+        );
+    }
+
+    // Built from consts only: none of the sample scan's secret sentinels can leak into it.
+    for needle in [
+        "Local*P4ssword!",
+        "gpp-cpassword",
+        "Groups.xml",
+        "server.pfx",
+        "password=",
+    ] {
+        assert!(
+            !raw.contains(needle),
+            "styling file must not leak {needle}: {raw}"
+        );
+    }
+
+    // bloodhound.json top-level keys are still exactly `graph` and `metadata` (shape untouched).
+    let bh = std::fs::read_to_string(dir.join("bloodhound.json")).unwrap();
+    let bv: serde_json::Value = serde_json::from_str(&bh).unwrap();
+    let keys: std::collections::BTreeSet<&str> =
+        bv.as_object().unwrap().keys().map(|s| s.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["graph", "metadata"].into_iter().collect(),
+        "bloodhound.json top-level keys unchanged"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

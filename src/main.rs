@@ -260,10 +260,18 @@ fn main() -> anyhow::Result<()> {
     // Optional BloodHound CE OpenGraph export of the share edges (roadmap B1).
     if cli.bloodhound {
         match report::write_bloodhound(&cli.output, &results) {
-            Ok((n, e)) => info!(
-                "wrote BloodHound OpenGraph ({n} node(s), {e} edge(s)) to {}",
-                cli.output.join("bloodhound.json").display()
-            ),
+            Ok((n, e)) => {
+                info!(
+                    "wrote BloodHound OpenGraph ({n} node(s), {e} edge(s)) to {}",
+                    cli.output.join("bloodhound.json").display()
+                );
+                info!(
+                    "wrote BloodHound node styling to {} (import once with POST /api/v2/custom-nodes)",
+                    cli.output
+                        .join(report::bloodhound::CUSTOM_NODES_FILE)
+                        .display()
+                );
+            }
             Err(e) => warn!("writing BloodHound export failed: {e:#}"),
         }
     }

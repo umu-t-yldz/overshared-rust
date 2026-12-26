@@ -45,7 +45,7 @@ Overall  [�����������������۰�]  100%   (pur
 - [ ] containerized-Samba integration tests
 - [ ] LLM fingerprinting (optional llm feature)
 - [ ] local folder rename shareMapper to overShared (fresh session)
-- [ ] BloodHound styling model.json for the custom OverShared kinds
+- [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
 - [ ] scan-diff HTML dashboard view
 - [ ] TOML scan-profile config
 

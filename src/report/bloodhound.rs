@@ -34,6 +34,18 @@
 //!
 //! This enrichment is still **properties only**: it performs NO SharpHound-style AD pathing and NO
 //! group-membership expansion — a broad group is flagged by its name/SID on the ACE alone.
+//!
+//! ## Custom-node styling
+//!
+//! With `--bloodhound`, a companion [`CUSTOM_NODES_FILE`] is written next to `bloodhound.json`: the
+//! exact `POST /api/v2/custom-nodes` request body that styles overShared's custom node kinds in
+//! BloodHound CE with Font Awesome icons + colors. Only the three NODE kinds are styled — CE's
+//! custom-nodes API is keyed by node kind, so the edge kinds (`…HostsShare` / `…CanRead` /
+//! `…CanWrite`) and the `OverShared` source kind cannot be styled. POST the body once; the API
+//! returns `409 Conflict` if a kind already exists, in which case
+//! `PUT /api/v2/custom-nodes/{kind}` with a `{"config": {…}}` body updates it instead. The v9
+//! extension-schema mechanism is deliberately NOT emitted — it would require renaming the kinds to a
+//! `<namespace>_` form and break existing consumers of `bloodhound.json`.
 
 use crate::model::{AccessType, ScanResults, Share, ShareAcl};
 use crate::report::reachability::{self, Sensitivity, Via};
@@ -47,6 +59,22 @@ const KIND_TRUSTEE: &str = "OverSharedTrustee";
 const EDGE_HOSTS: &str = "OverSharedHostsShare";
 const EDGE_CANREAD: &str = "OverSharedCanRead";
 const EDGE_CANWRITE: &str = "OverSharedCanWrite";
+
+/// The literal `icon.type` BloodHound CE expects for a Font Awesome glyph.
+const FA_TYPE: &str = "font-awesome";
+
+/// `(kind, Font-Awesome glyph, hex color)` for each custom NODE kind overShared emits. Keyed off
+/// the same `KIND_*` consts the node builders use, so the styling keys can never drift from the
+/// kinds actually emitted into `bloodhound.json`. The glyphs are free-solid names (no `fa-` prefix)
+/// that exist in both FA5 and FA6.
+const NODE_STYLES: [(&str, &str, &str); 3] = [
+    (KIND_COMPUTER, "server", "#4D93D9"),
+    (KIND_SHARE, "folder-open", "#F5A623"),
+    (KIND_TRUSTEE, "users", "#7ED321"),
+];
+
+/// Companion file written next to `bloodhound.json`: the `POST /api/v2/custom-nodes` request body.
+pub const CUSTOM_NODES_FILE: &str = "bloodhound-custom-nodes.json";
 
 type Props = BTreeMap<String, serde_json::Value>;
 
@@ -404,6 +432,51 @@ pub fn build(r: &ScanResults) -> OpenGraph {
             source_kind: SRC_KIND.to_string(),
         },
     }
+}
+
+/// The `POST /api/v2/custom-nodes` request body: each custom NODE kind mapped to its icon. A
+/// `BTreeMap` key order + the fixed field order of [`Icon`] make the serialization deterministic.
+#[derive(Debug, Serialize)]
+pub struct CustomNodes {
+    pub custom_types: BTreeMap<String, CustomType>,
+}
+
+/// One custom-node kind's styling entry.
+#[derive(Debug, Serialize)]
+pub struct CustomType {
+    pub icon: Icon,
+}
+
+/// A Font Awesome icon: `type` (always [`FA_TYPE`]), a free-solid glyph `name` (no `fa-` prefix),
+/// and a `#RRGGBB` color.
+#[derive(Debug, Serialize)]
+pub struct Icon {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    pub color: String,
+}
+
+/// Build the BloodHound CE custom-node styling payload from [`NODE_STYLES`]. Takes no
+/// [`ScanResults`]: it is static, built from consts only, so it can never carry scan data or
+/// recovered secret material into the styling file.
+pub fn custom_nodes() -> CustomNodes {
+    let custom_types = NODE_STYLES
+        .iter()
+        .map(|(kind, name, color)| {
+            (
+                (*kind).to_string(),
+                CustomType {
+                    icon: Icon {
+                        kind: FA_TYPE.to_string(),
+                        name: (*name).to_string(),
+                        color: (*color).to_string(),
+                    },
+                },
+            )
+        })
+        .collect();
+    CustomNodes { custom_types }
 }
 
 #[cfg(test)]
@@ -903,6 +976,87 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn every_emitted_node_kind_is_styled() {
+        // A single Allow ACE emits all three NODE kinds (computer + share + trustee). SRC_KIND is
+        // only the metadata source_kind — it is never appended to a node's `kinds` — so every kind
+        // on every node must be a styled custom-node kind.
+        let g = build(&results(vec![acl("Everyone", "Read", None, true)]));
+        let styled = custom_nodes().custom_types;
+        let emitted: BTreeSet<&str> = g
+            .graph
+            .nodes
+            .iter()
+            .flat_map(|n| n.kinds.iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            emitted,
+            [KIND_COMPUTER, KIND_SHARE, KIND_TRUSTEE]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the one-ACE graph emits exactly the three NODE kinds"
+        );
+        for kind in &emitted {
+            assert!(
+                styled.contains_key(*kind),
+                "emitted node kind {kind} must be styled"
+            );
+        }
+    }
+
+    #[test]
+    fn no_extra_styled_kinds() {
+        let styled = custom_nodes().custom_types;
+        let keys: BTreeSet<&str> = styled.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [KIND_COMPUTER, KIND_SHARE, KIND_TRUSTEE]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "only the three NODE kinds are styled"
+        );
+        // No edge kind and no source kind may appear as a styled key.
+        for forbidden in [EDGE_HOSTS, EDGE_CANREAD, EDGE_CANWRITE, SRC_KIND] {
+            assert!(
+                !styled.contains_key(forbidden),
+                "{forbidden} must not be styled (CE custom-nodes is keyed by node kind only)"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_nodes_shape_matches_api() {
+        let v = serde_json::to_value(custom_nodes()).unwrap();
+        let types = &v["custom_types"];
+        for kind in [KIND_COMPUTER, KIND_SHARE, KIND_TRUSTEE] {
+            let icon = &types[kind]["icon"];
+            assert_eq!(icon["type"], "font-awesome", "{kind} icon.type");
+            let name = icon["name"].as_str().expect("name is a string");
+            assert!(!name.is_empty(), "{kind} icon.name non-empty");
+            assert!(name.is_ascii(), "{kind} icon.name ASCII");
+            assert!(
+                !name.starts_with("fa-"),
+                "{kind} icon.name must omit the fa- prefix"
+            );
+            let color = icon["color"].as_str().expect("color is a string");
+            assert!(
+                color.len() == 7 && color.starts_with('#'),
+                "{kind} icon.color is #RRGGBB: {color}"
+            );
+            assert!(
+                color[1..].chars().all(|c| c.is_ascii_hexdigit()),
+                "{kind} icon.color is 6 ASCII hex digits: {color}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_nodes_serialization_is_stable() {
+        let a = serde_json::to_string_pretty(&custom_nodes()).unwrap();
+        let b = serde_json::to_string_pretty(&custom_nodes()).unwrap();
+        assert_eq!(a, b, "two serializations must be byte-identical");
     }
 
     #[test]
