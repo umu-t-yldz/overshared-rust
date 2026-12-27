@@ -469,6 +469,50 @@ fn render_scan_diff(diff: Option<&crate::diff::ScanDiff>) -> (String, String) {
     (btn, panel)
 }
 
+/// Render the File ACLs tab (`--file-acls`): per-object NTFS DACLs across the crawled files, as one
+/// table mirroring the Shares & ACLs tab's allow/deny badge styling. Returns `(tab-button,
+/// tab-panel)`; when no file carries NTFS ACEs it yields two empty strings so the report is
+/// byte-for-byte unchanged on a default (no `--file-acls`) run. The leading whitespace in each
+/// string matches the hand-written tab markup so a populated tab slots in cleanly.
+fn render_file_acls(files: &[crate::model::FileEntry]) -> (String, String) {
+    let n: usize = files.iter().map(|f| f.ntfs_acls.len()).sum();
+    if n == 0 {
+        return (String::new(), String::new());
+    }
+    let mut rows = String::new();
+    for f in files {
+        for a in &f.ntfs_acls {
+            let cls = if a.access_type == crate::model::AccessType::Deny {
+                "enc"
+            } else {
+                "plain"
+            };
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td></tr>",
+                esc(&f.computer),
+                esc(&f.share_name),
+                esc(&f.relative_path),
+                esc(&a.identity),
+                esc(&a.permissions),
+                cls,
+                a.access_type,
+            );
+        }
+    }
+    let btn = format!(
+        "\n    <button class=\"tabbtn\" id=\"btn-fileacls\" onclick=\"smTab('fileacls')\">File ACLs ({n})</button>"
+    );
+    let body = body_or_empty(rows, 6);
+    let panel = format!(
+        "\n\n  <div class=\"tabsec\" id=\"tab-fileacls\">\n    \
+         <input class=\"search\" id=\"f-fileacls\" onkeyup=\"smFilter('fileacls')\" placeholder=\"Filter file ACLs...\">\n    \
+         <table class=\"data\"><thead><tr><th>Computer</th><th>Share</th><th>Path</th><th>Identity</th><th>Permissions</th><th>Access</th></tr></thead>\n    <tbody>{body}</tbody></table>\n  </div>",
+        body = body,
+    );
+    (btn, panel)
+}
+
 /// A `<tbody>` row set, or a centered empty-state row spanning `cols` columns.
 fn body_or_empty(rows: String, cols: usize) -> String {
     if rows.is_empty() {
@@ -562,18 +606,44 @@ pub fn write_report(
         }
     }
 
-    // --- Interesting files table ---
+    // --- Interesting files table (owner/group columns appear only on a --file-acls run, so the
+    // default report stays byte-for-byte identical). Gated on ALL files (not just interesting ones)
+    // to match csvout::has_ntfs_owner_group, so the HTML interesting table and interesting-files.csv
+    // always agree on whether the Owner/Group columns appear. ---
+    let show_file_owner = r
+        .files
+        .iter()
+        .any(|f| f.owner.is_some() || f.group.is_some());
+    let files_extra_th = if show_file_owner {
+        "<th>Owner</th><th>Group</th>"
+    } else {
+        ""
+    };
     let mut file_rows = String::new();
     for f in r.files.iter().filter(|f| f.interesting) {
-        let _ = write!(
-            file_rows,
-            "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&f.computer),
-            esc(&f.share_name),
-            esc(&f.unc_path),
-            f.size,
-            esc(f.interest_reason.as_deref().unwrap_or("")),
-        );
+        if show_file_owner {
+            let _ = write!(
+                file_rows,
+                "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&f.computer),
+                esc(&f.share_name),
+                esc(&f.unc_path),
+                f.size,
+                esc(f.interest_reason.as_deref().unwrap_or("")),
+                esc(f.owner.as_deref().unwrap_or("")),
+                esc(f.group.as_deref().unwrap_or("")),
+            );
+        } else {
+            let _ = write!(
+                file_rows,
+                "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&f.computer),
+                esc(&f.share_name),
+                esc(&f.unc_path),
+                f.size,
+                esc(f.interest_reason.as_deref().unwrap_or("")),
+            );
+        }
     }
 
     // --- Computers table ---
@@ -628,10 +698,13 @@ pub fn write_report(
 
     let findings_rows = body_or_empty(findings_rows, 6);
     let acl_rows = body_or_empty(acl_rows, 7);
-    let file_rows = body_or_empty(file_rows, 5);
+    let file_rows = body_or_empty(file_rows, if show_file_owner { 7 } else { 5 });
     let secret_rows = body_or_empty(secret_rows, 7);
     let content_rows = body_or_empty(content_rows, 6);
     let n_content = r.content_matches.len();
+    // File ACLs tab (--file-acls): empty strings when no per-object ACLs were collected, so the
+    // report is byte-for-byte unchanged on a default run (mirrors the Scan Diff tab's pattern).
+    let (fileacls_btn, fileacls_panel) = render_file_acls(&r.files);
     // --- Reachability table (M-v2.4): who reaches sensitive shares, direct ACE vs broad group ---
     let reach = super::reachability::compute(r);
     let n_reach = reach.rows.len();
@@ -771,7 +844,7 @@ pub fn write_report(
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
     <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
     <button class="tabbtn" id="btn-reach" onclick="smTab('reach')">Reachability ({n_reach})</button>
-    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>{diff_btn}
+    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>{diff_btn}{fileacls_btn}
   </div>
 
   <div class="tabsec active" id="tab-findings">
@@ -788,7 +861,7 @@ pub fn write_report(
 
   <div class="tabsec" id="tab-files">
     <input class="search" id="f-files" onkeyup="smFilter('files')" placeholder="Filter files...">
-    <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>UNC Path</th><th>Size</th><th>Reason</th></tr></thead>
+    <table class="data"><thead><tr><th>Computer</th><th>Share</th><th>UNC Path</th><th>Size</th><th>Reason</th>{files_extra_th}</tr></thead>
     <tbody>{file_rows}</tbody></table>
   </div>
 
@@ -814,7 +887,7 @@ pub fn write_report(
     <input class="search" id="f-computers" onkeyup="smFilter('computers')" placeholder="Filter computers...">
     <table class="data"><thead><tr><th>Name</th><th>DNS Hostname</th><th>Operating System</th><th>445 Open</th></tr></thead>
     <tbody>{computer_rows}</tbody></table>
-  </div>{diff_panel}
+  </div>{diff_panel}{fileacls_panel}
 </div>
 <footer>Generated by overShared &middot; scan started {started} &middot; finished {finished}</footer>
 <script>
@@ -872,6 +945,9 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         findings_rows = findings_rows,
         acl_rows = acl_rows,
         file_rows = file_rows,
+        files_extra_th = files_extra_th,
+        fileacls_btn = fileacls_btn,
+        fileacls_panel = fileacls_panel,
         secret_rows = secret_rows,
         content_rows = content_rows,
         n_content = n_content,

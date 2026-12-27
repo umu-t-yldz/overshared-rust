@@ -4,6 +4,7 @@
 //! It ties together connect → negotiate → NTLM session-setup → tree-connect IPC$ → DCERPC
 //! `srvsvc` enumeration → per-share DACL retrieval.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use sm_auth::Credential;
@@ -144,6 +145,14 @@ pub struct CrawledEntry {
     pub size: u64,
     /// File bytes — present only when `read_if` asked for this file to be read.
     pub content: Option<Vec<u8>>,
+    /// Owner principal of the object's NTFS security descriptor. A resolved `DOMAIN\name` after
+    /// the LSAT pass (or a well-known / raw SID if unresolved); `None` unless per-object ACLs were
+    /// collected (`want_acls`). Empty on the default crawl.
+    pub owner: Option<String>,
+    /// Group principal of the object's NTFS security descriptor (see `owner`).
+    pub group: Option<String>,
+    /// Per-object NTFS DACL ACEs. Empty unless per-object ACLs were collected (`want_acls`).
+    pub acls: Vec<Ace>,
 }
 
 /// Join a share-relative directory path and an entry name with a backslash (root dir = empty).
@@ -162,6 +171,11 @@ fn join_rel(dir: &str, name: &str) -> String {
 /// byte cap to read. Directory recursion is bounded by `max_depth` (root entries are depth 0);
 /// each share records at most `max_files_per_share` files. Shares/dirs the identity cannot open
 /// are skipped rather than failing the whole crawl.
+///
+/// `want_acls` opts into collecting each object's NTFS security descriptor (owner/group/DACL) via
+/// one extra QUERY_INFO round-trip per object, then resolving SIDs through one batched LSAT lookup
+/// over IPC$. It is off by default so the standard crawl pays no extra traffic.
+#[allow(clippy::too_many_arguments)]
 pub async fn crawl_host<F>(
     host: &str,
     cred: &Credential,
@@ -169,6 +183,7 @@ pub async fn crawl_host<F>(
     shares: &[String],
     max_depth: usize,
     max_files_per_share: usize,
+    want_acls: bool,
     read_if: F,
 ) -> Result<Vec<CrawledEntry>, SrvError>
 where
@@ -182,6 +197,7 @@ where
         shares,
         max_depth,
         max_files_per_share,
+        want_acls,
         read_if,
     )
     .await
@@ -197,6 +213,7 @@ pub async fn crawl_host_kerberos<F>(
     shares: &[String],
     max_depth: usize,
     max_files_per_share: usize,
+    want_acls: bool,
     read_if: F,
 ) -> Result<Vec<CrawledEntry>, SrvError>
 where
@@ -210,23 +227,33 @@ where
         shares,
         max_depth,
         max_files_per_share,
+        want_acls,
         read_if,
     )
     .await
 }
 
 /// Shared post-authentication crawl body, used by both the NTLM and Kerberos entry points.
+#[allow(clippy::too_many_arguments)]
 async fn crawl_after_auth<F>(
     conn: &mut Connection,
     host: &str,
     shares: &[String],
     max_depth: usize,
     max_files_per_share: usize,
+    want_acls: bool,
     read_if: F,
 ) -> Result<Vec<CrawledEntry>, SrvError>
 where
     F: Fn(&str, &str, u64) -> Option<usize>,
 {
+    // AdditionalInformation for a per-object SECURITY query: owner + group + DACL (SACL skipped —
+    // it needs ACCESS_SYSTEM_SECURITY + SeSecurityPrivilege).
+    const SD_INFO: u32 = wire::secinfo::OWNER | wire::secinfo::GROUP | wire::secinfo::DACL;
+    // DesiredAccess additions when collecting SDs — READ_CONTROL is required or QUERY_INFO SECURITY
+    // is denied.
+    let dir_access = wire::create::FILE_LIST_DIRECTORY | wire::create::FILE_READ_ATTRIBUTES;
+
     let mut out = Vec::new();
     for share in shares {
         let unc = format!("\\\\{host}\\{share}");
@@ -234,22 +261,70 @@ where
             Ok(t) => t,
             Err(_) => continue, // identity has no access to this share
         };
+        let share_start = out.len();
+        // Directory SDs, keyed by share-relative path, collected while each directory handle is
+        // open and applied to that share's directory entries at the end of the share.
+        let mut dir_sds: HashMap<String, crate::sd::SecurityDescriptor> = HashMap::new();
         let mut files_seen = 0usize;
         // Depth-first stack of (relative dir path, depth); root is "".
         let mut stack = vec![(String::new(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
-            let dir_fid = match ops::open(
-                conn,
-                tree.tree_id,
-                &dir,
-                wire::create::FILE_LIST_DIRECTORY | wire::create::FILE_READ_ATTRIBUTES,
-                wire::create::FILE_DIRECTORY_FILE,
-            )
-            .await
-            {
-                Ok(f) => f,
-                Err(_) => continue,
+            // Open the directory. When collecting ACLs we ask for READ_CONTROL so the directory's
+            // own SECURITY descriptor can be queried; if that open is denied we retry once WITHOUT
+            // READ_CONTROL so an identity with list/traverse but not READ_CONTROL still enumerates
+            // (and secret-scans) the whole subtree — it just won't carry an SD. `has_read_control`
+            // tracks whether the handle can actually serve the SECURITY query.
+            let (dir_fid, has_read_control) = if want_acls {
+                match ops::open(
+                    conn,
+                    tree.tree_id,
+                    &dir,
+                    dir_access | wire::create::READ_CONTROL,
+                    wire::create::FILE_DIRECTORY_FILE,
+                )
+                .await
+                {
+                    Ok(f) => (f, true),
+                    // READ_CONTROL denied — fall back to a plain open so the subtree is not lost.
+                    Err(_) => match ops::open(
+                        conn,
+                        tree.tree_id,
+                        &dir,
+                        dir_access,
+                        wire::create::FILE_DIRECTORY_FILE,
+                    )
+                    .await
+                    {
+                        Ok(f) => (f, false),
+                        Err(_) => continue,
+                    },
+                }
+            } else {
+                match ops::open(
+                    conn,
+                    tree.tree_id,
+                    &dir,
+                    dir_access,
+                    wire::create::FILE_DIRECTORY_FILE,
+                )
+                .await
+                {
+                    Ok(f) => (f, false),
+                    Err(_) => continue,
+                }
             };
+            // Query this directory's own SD while its handle is open (best-effort). Skip it when the
+            // handle lacks READ_CONTROL (the fallback open), where the query would only be denied.
+            if want_acls && has_read_control {
+                let sd_bytes = ops::query_security(conn, tree.tree_id, dir_fid, SD_INFO)
+                    .await
+                    .unwrap_or_default();
+                if !sd_bytes.is_empty() {
+                    if let Ok(sd) = crate::sd::parse_security_descriptor(&sd_bytes) {
+                        dir_sds.insert(dir.clone(), sd);
+                    }
+                }
+            }
             let entries = ops::list_directory(conn, tree.tree_id, dir_fid).await;
             let _ = ops::close(conn, tree.tree_id, dir_fid).await;
             let Ok(entries) = entries else { continue };
@@ -266,6 +341,9 @@ where
                         is_dir: true,
                         size: 0,
                         content: None,
+                        owner: None,
+                        group: None,
+                        acls: Vec::new(),
                     });
                     if depth < max_depth {
                         stack.push((rel, depth + 1));
@@ -275,23 +353,158 @@ where
                         continue;
                     }
                     files_seen += 1;
-                    let content = match read_if(share, &rel, e.size) {
-                        Some(cap) => ops::read_file(conn, tree.tree_id, &rel, cap).await.ok(),
-                        None => None,
-                    };
+                    let want_read = read_if(share, &rel, e.size);
+                    let (content, owner, group, acls) =
+                        collect_file(conn, tree.tree_id, &rel, want_acls, want_read, SD_INFO).await;
                     out.push(CrawledEntry {
                         share: share.clone(),
                         rel_path: rel,
                         is_dir: false,
                         size: e.size,
                         content,
+                        owner,
+                        group,
+                        acls,
                     });
+                }
+            }
+        }
+        // Fold each directory's SD onto its entry (the entry was pushed by the parent listing).
+        if want_acls {
+            for e in out[share_start..].iter_mut() {
+                if e.is_dir {
+                    if let Some(sd) = dir_sds.get(&e.rel_path) {
+                        e.owner = sd.owner.clone();
+                        e.group = sd.group.clone();
+                        e.acls = sd.dacl.clone();
+                    }
                 }
             }
         }
         let _ = ops::tree_disconnect(conn, tree.tree_id).await;
     }
+
+    // One batched LSAT lookup over IPC$ resolves every custom SID (owner/group/ACE) the crawl
+    // surfaced; best-effort, so any failure just leaves those as raw SIDs.
+    if want_acls {
+        resolve_crawl_acl_names(conn, host, &mut out).await;
+    }
     Ok(out)
+}
+
+/// Gather a file's content and (when `want_acls`) its NTFS security descriptor over a SINGLE open
+/// handle: the handle carries `READ_CONTROL` for the SECURITY query plus `FILE_READ_DATA` only when
+/// the content is wanted, and the read reuses that same handle. Returns
+/// `(content, owner_sid, group_sid, dacl)`. Best-effort throughout: a denied SECURITY open falls
+/// back to the plain read path so content gathering (secret scanning) is never lost, and the SD
+/// simply stays empty. With `want_acls` off it is byte-for-byte the original read-only behaviour.
+async fn collect_file(
+    conn: &mut Connection,
+    tree_id: u32,
+    rel: &str,
+    want_acls: bool,
+    want_read: Option<usize>,
+    sd_info: u32,
+) -> (Option<Vec<u8>>, Option<String>, Option<String>, Vec<Ace>) {
+    if !want_acls {
+        let content = match want_read {
+            Some(cap) => ops::read_file(conn, tree_id, rel, cap).await.ok(),
+            None => None,
+        };
+        return (content, None, None, Vec::new());
+    }
+
+    let mut access = wire::create::FILE_READ_ATTRIBUTES | wire::create::READ_CONTROL;
+    if want_read.is_some() {
+        access |= wire::create::FILE_READ_DATA;
+    }
+    match ops::open(
+        conn,
+        tree_id,
+        rel,
+        access,
+        wire::create::FILE_NON_DIRECTORY_FILE,
+    )
+    .await
+    {
+        Ok(fid) => {
+            let sd_bytes = ops::query_security(conn, tree_id, fid, sd_info)
+                .await
+                .unwrap_or_default();
+            let (owner, group, acls) = match crate::sd::parse_security_descriptor(&sd_bytes) {
+                Ok(sd) if !sd_bytes.is_empty() => (sd.owner, sd.group, sd.dacl),
+                _ => (None, None, Vec::new()),
+            };
+            let content = match want_read {
+                Some(cap) => ops::read_open_file(conn, tree_id, fid, cap).await.ok(),
+                None => None,
+            };
+            let _ = ops::close(conn, tree_id, fid).await;
+            (content, owner, group, acls)
+        }
+        // Could not open with READ_CONTROL (no SD) — still gather content via the plain path.
+        Err(_) => {
+            let content = match want_read {
+                Some(cap) => ops::read_file(conn, tree_id, rel, cap).await.ok(),
+                None => None,
+            };
+            (content, None, None, Vec::new())
+        }
+    }
+}
+
+/// Resolve the custom domain SIDs (owner/group/ACE principals the static well-known table can't
+/// name) that the crawl surfaced to `DOMAIN\name` via one batched `LsarLookupSids` over IPC$.
+/// Mirrors [`resolve_acl_names`]. Best-effort: a non-DC host, a denied policy open, or any LSAT
+/// failure just leaves those as raw SIDs.
+async fn resolve_crawl_acl_names(conn: &mut Connection, host: &str, out: &mut [CrawledEntry]) {
+    let mut unknown: Vec<String> = Vec::new();
+    let push_unknown = |sid: &str, unknown: &mut Vec<String>| {
+        if !sid.is_empty()
+            && crate::sd::well_known_name(sid).is_none()
+            && !unknown.iter().any(|s| s == sid)
+        {
+            unknown.push(sid.to_string());
+        }
+    };
+    for e in out.iter() {
+        if let Some(o) = &e.owner {
+            push_unknown(o, &mut unknown);
+        }
+        if let Some(g) = &e.group {
+            push_unknown(g, &mut unknown);
+        }
+        for a in &e.acls {
+            push_unknown(&a.sid, &mut unknown);
+        }
+    }
+    if unknown.is_empty() {
+        return;
+    }
+    let unc = format!("\\\\{host}\\IPC$");
+    let Ok(tree) = ops::tree_connect(conn, &unc).await else {
+        return;
+    };
+    let map = crate::lsarpc::resolve_sids(conn, tree.tree_id, &unknown).await;
+    let _ = ops::tree_disconnect(conn, tree.tree_id).await;
+    let Ok(map) = map else {
+        return;
+    };
+    for e in out.iter_mut() {
+        if let Some(n) = e.owner.as_ref().and_then(|o| map.get(o)).cloned() {
+            e.owner = Some(n);
+        }
+        if let Some(n) = e.group.as_ref().and_then(|g| map.get(g)).cloned() {
+            e.group = Some(n);
+        }
+        for a in &mut e.acls {
+            if a.name.is_none() {
+                if let Some(n) = map.get(&a.sid) {
+                    a.name = Some(n.clone());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

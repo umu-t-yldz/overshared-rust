@@ -17,6 +17,10 @@ pub struct CrawlConfig {
     pub max_files_per_share: usize,
     /// Share names never crawled (case-insensitive).
     pub skip_shares: Vec<String>,
+    /// Collect per-object NTFS ACLs (owner/group/DACL) during the pure-Rust crawl (`--file-acls`).
+    /// Off by default: it adds one QUERY_INFO round-trip per object and only applies to the
+    /// pure-Rust SMB path (the OS-UNC / local crawl ignores it).
+    pub want_acls: bool,
 }
 
 impl Default for CrawlConfig {
@@ -27,6 +31,7 @@ impl Default for CrawlConfig {
             // Admin/default shares are flagged as high risk but not crawled by default
             // (crawling C$/ADMIN$ walks the whole OS drive). Override via config later.
             skip_shares: vec!["ipc$".to_string(), "c$".to_string(), "admin$".to_string()],
+            want_acls: false,
         }
     }
 }
@@ -351,6 +356,9 @@ fn walk(
             accessed: fmt_time(meta.accessed().ok()),
             interesting: interest.is_some(),
             interest_reason: interest,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None, // OS-UNC/local crawl: files are read from unc_path on demand
         });
         *count += 1;

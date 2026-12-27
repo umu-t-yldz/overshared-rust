@@ -122,6 +122,9 @@ fn main() {
                 accessed: None,
                 interesting: interesting.is_some(),
                 interest_reason: interesting.map(|s| s.to_string()),
+                owner: None,
+                group: None,
+                ntfs_acls: Vec::new(),
                 content: None,
             }
         };

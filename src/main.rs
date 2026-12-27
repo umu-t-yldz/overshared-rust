@@ -1162,6 +1162,7 @@ fn gather_smb_one_domain(
         let mut ccfg = crawl::CrawlConfig {
             max_depth: cli.max_depth,
             max_files_per_share: cli.max_files,
+            want_acls: cli.file_acls,
             ..Default::default()
         };
         if cli.crawl_admin {

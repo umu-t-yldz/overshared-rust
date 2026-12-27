@@ -186,6 +186,13 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub crawl_admin: bool,
 
+    /// Collect per-object NTFS ACLs (owner/group/DACL) for each crawled file and directory
+    /// (pure-Rust SMB path only). Adds one QUERY_INFO round-trip per object and a batched LSAT SID
+    /// lookup per host, so it is off by default; when set, owner/group columns appear in the file
+    /// CSV/HTML and a long-format `file-acls.csv` (plus a "File ACLs" dashboard tab) is produced.
+    #[arg(long, default_value_t = false)]
+    pub file_acls: bool,
+
     /// Extra file extensions to treat as interesting (comma-separated, e.g. `dwg,rvt`).
     #[arg(long)]
     pub interesting_ext: Option<String>,

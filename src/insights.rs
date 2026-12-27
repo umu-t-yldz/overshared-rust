@@ -635,6 +635,9 @@ mod tests {
             accessed: None,
             interesting: false,
             interest_reason: None,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         };
         let mut r = ScanResults::default();
@@ -708,6 +711,9 @@ mod tests {
             accessed: None,
             interesting: false,
             interest_reason: None,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         };
         let finding = |computer: &str, share: &str| Finding {
@@ -787,6 +793,9 @@ mod tests {
             accessed: None,
             interesting: false,
             interest_reason: None,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         };
         let mut r = ScanResults::default();

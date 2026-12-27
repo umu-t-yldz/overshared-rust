@@ -270,7 +270,20 @@ pub async fn read_file(
         wire::create::FILE_NON_DIRECTORY_FILE,
     )
     .await?;
+    let res = read_open_file(conn, tree_id, fid, cap).await;
+    let _ = close(conn, tree_id, fid).await;
+    res
+}
 
+/// Read up to `cap` bytes from an already-open file handle (the caller owns the open/close). Split
+/// out of [`read_file`] so the per-object-ACL crawl can reuse a single handle for both the SECURITY
+/// query and the content read instead of opening the file twice.
+pub async fn read_open_file(
+    conn: &mut Connection,
+    tree_id: u32,
+    fid: wire::FileId,
+    cap: usize,
+) -> Result<Vec<u8>, SessionError> {
     let mut data = Vec::new();
     let mut offset = 0u64;
     // Without SMB2_GLOBAL_CAP_LARGE_MTU negotiated, a single READ is capped at 64 KiB regardless
@@ -300,7 +313,6 @@ pub async fn read_file(
             break;
         }
         if h.status != wire::status::SUCCESS {
-            let _ = close(conn, tree_id, fid).await;
             return Err(match h.status {
                 wire::status::ACCESS_DENIED => SessionError::AccessDenied,
                 other => SessionError::UnexpectedStatus(other),
@@ -313,8 +325,47 @@ pub async fn read_file(
         offset += chunk.len() as u64;
         data.extend(chunk);
     }
-    let _ = close(conn, tree_id, fid).await;
     Ok(data)
+}
+
+/// QUERY_INFO (SECURITY) against an already-open handle: returns the raw self-relative security
+/// descriptor bytes. Best-effort, mirroring the crawl's never-fail-hard pattern — any denial or
+/// unexpected status yields empty bytes rather than an error. On STATUS_BUFFER_TOO_SMALL /
+/// STATUS_BUFFER_OVERFLOW the query is retried ONCE with a ~1 MiB buffer, then gives up (never
+/// loops). The handle must have been opened with `READ_CONTROL` in its DesiredAccess.
+pub async fn query_security(
+    conn: &mut Connection,
+    tree_id: u32,
+    file_id: wire::FileId,
+    additional_information: u32,
+) -> Result<Vec<u8>, SessionError> {
+    const FIRST: u32 = 65_536;
+    const RETRY: u32 = 1 << 20;
+    let mut output_buffer_length = FIRST;
+    let mut retried = false;
+    loop {
+        let header = conn.request_header(Command::QueryInfo, tree_id);
+        let mut body = wire::Writer::new();
+        wire::QueryInfoSecurityRequest {
+            file_id,
+            additional_information,
+            output_buffer_length,
+        }
+        .encode(&mut body);
+        conn.send(&header, body.as_slice()).await?;
+
+        let msg = conn.recv_final().await?;
+        let (status, output) = wire::parse_query_info_output(&msg)?;
+        match status {
+            wire::status::SUCCESS => return Ok(output),
+            wire::STATUS_BUFFER_TOO_SMALL | wire::STATUS_BUFFER_OVERFLOW if !retried => {
+                retried = true;
+                output_buffer_length = RETRY;
+            }
+            // Denied / unexpected / still-too-small after the one retry: no SD (never fail the crawl).
+            _ => return Ok(Vec::new()),
+        }
+    }
 }
 
 /// CLOSE a file/pipe handle (best-effort).

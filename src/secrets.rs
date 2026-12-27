@@ -97,6 +97,9 @@ mod tests {
             accessed: None,
             interesting: true,
             interest_reason: None,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         }
     }

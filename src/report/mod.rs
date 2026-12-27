@@ -30,6 +30,7 @@ pub fn write_all(
     csvout::write_acls(&dir.join("share-acls.csv"), &results.shares)?;
     csvout::write_files(&dir.join("share-files.csv"), &results.files)?;
     csvout::write_interesting(&dir.join("interesting-files.csv"), &results.files)?;
+    csvout::write_ntfs_acls(&dir.join("file-acls.csv"), &results.files)?;
     csvout::write_findings(&dir.join("findings.csv"), &results.findings)?;
     csvout::write_secrets(&dir.join("secrets.csv"), &results.secrets)?;
     csvout::write_content_matches(&dir.join("content-matches.csv"), &results.content_matches)?;
