@@ -41,6 +41,11 @@ sm-smb = { path = "crates/sm-smb" }
 sm-krb = { path = "crates/sm-krb" }
 # Small runtime to drive the async pure-Rust SMB client from the sync enumerator trait.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+# TLS for the OPT-IN LLM enrichment backend's hand-rolled HTTPS client (`enrich_llm`). Already in
+# the lockfile transitively (ldap3 -> tokio-native-tls); on Windows it uses SChannel via the
+# pure-winapi `schannel` crate, so it adds no C toolchain requirement on windows-gnu. The default
+# build never constructs a TLS connector (enrichment is off unless `--llm-enrich` is passed).
+native-tls = "0.2"
 
 # SMB share + ACL enumeration backend. libsmbclient is a C library present on Linux
 # (libsmbclient-dev); gate it behind a feature so the core compiles everywhere.

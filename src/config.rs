@@ -75,6 +75,13 @@ pub const EXCLUDED_KEYS: &[&str] = &[
     "resume",
     "diff",
     "config",
+    // Opt-in LLM enrichment is a mode-switch + network egress decision, not a scan-tuning knob, so
+    // it is never allowed in a scan profile (the API key is env-only and these keys are rejected).
+    "llm-enrich",
+    "llm-endpoint",
+    "llm-model",
+    "llm-timeout",
+    "llm-max-shares",
 ];
 
 /// Read and parse a scan profile from `path`, with errors that name the path.
@@ -417,6 +424,17 @@ mod tests {
     #[test]
     fn profile_rejects_excluded_target_key() {
         let e = parse_profile("[scan]\ntarget = \"fs01\"\n").unwrap_err();
+        assert!(
+            e.to_string().contains("not allowed in a scan profile"),
+            "message was: {e}"
+        );
+    }
+
+    #[test]
+    fn profile_rejects_llm_endpoint_key() {
+        // Opt-in LLM enrichment is a mode-switch / egress decision, not a scan-tuning knob, so a
+        // profile may not smuggle it in.
+        let e = parse_profile("[scan]\nllm-endpoint = \"http://evil\"\n").unwrap_err();
         assert!(
             e.to_string().contains("not allowed in a scan profile"),
             "message was: {e}"

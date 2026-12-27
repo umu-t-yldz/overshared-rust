@@ -521,6 +521,13 @@ fn render_file_acls(files: &[crate::model::FileEntry]) -> (String, String) {
 /// CSV/JSON. The sensitivity cell leads with the numeric score so the existing `parseFloat` column
 /// sort works, and reuses existing badge classes so no CSS is added. `esc()` wraps every dynamic
 /// string.
+/// Render the Share Profiles tab (button + panel).
+///
+/// BYTE-STABILITY INVARIANT: when every profile has `enrichment == None` (the always-on
+/// deterministic base, i.e. the default build), the emitted markup is byte-identical to before the
+/// opt-in LLM backend landed. The optional enrichment is shown by APPENDING into the existing "Why"
+/// cell ONLY when `p.enrichment.is_some()` — no new column is added, so the header/colspan never
+/// change unconditionally.
 fn render_share_profiles(profiles: &[crate::model::ShareProfile]) -> (String, String) {
     let n = profiles.len();
     if n == 0 {
@@ -554,7 +561,19 @@ fn render_share_profiles(profiles: &[crate::model::ShareProfile]) -> (String, St
         } else {
             esc(&p.purpose_label)
         };
-        let why = esc(&p.rationale.join("; "));
+        // Base "Why" is the deterministic rationale. When (and only when) an opt-in enricher
+        // attached labels/a note, append them into this same cell — no extra column, so the default
+        // (enrichment == None) markup is byte-identical to before. Reuses the existing `badge enc`
+        // CSS class (no new styling).
+        let mut why = esc(&p.rationale.join("; "));
+        if let Some(enr) = &p.enrichment {
+            why.push_str("<br><span class=\"badge enc\">llm</span> ");
+            why.push_str(&esc(&enr.labels.join(", ")));
+            if let Some(note) = &enr.note {
+                why.push_str(" &mdash; ");
+                why.push_str(&esc(note));
+            }
+        }
         let _ = write!(
             rows,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\

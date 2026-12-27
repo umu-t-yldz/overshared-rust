@@ -17,6 +17,7 @@ pub mod diff;
 pub mod discovery;
 pub mod dpapi_online;
 pub mod dpapi_resolve;
+pub mod enrich_llm;
 pub mod fingerprint;
 pub mod insights;
 pub mod model;
