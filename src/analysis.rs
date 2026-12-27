@@ -18,12 +18,12 @@ const TAMPERABLE_EXTS: &[&str] = &[
 ];
 
 /// Last path component of a backslash/forward-slash relative path.
-fn base_name(rel: &str) -> &str {
+pub(crate) fn base_name(rel: &str) -> &str {
     rel.rsplit(['\\', '/']).next().unwrap_or(rel)
 }
 
 /// True if a file name ends with a tamperable executable/script extension (ASCII case-folded).
-fn is_tamperable(name: &str) -> bool {
+pub(crate) fn is_tamperable(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     TAMPERABLE_EXTS.iter().any(|e| n.ends_with(e))
 }

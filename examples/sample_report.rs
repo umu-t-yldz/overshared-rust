@@ -179,7 +179,7 @@ fn main() {
         decrypted: true,
     }];
 
-    let results = ScanResults {
+    let mut results = ScanResults {
         domain: Some("demo.local".into()),
         computers: vec![fs01, fs02],
         shares,
@@ -187,9 +187,13 @@ fn main() {
         findings,
         secrets,
         content_matches: Vec::new(),
+        share_profiles: Vec::new(),
         started: "2026-12-07 09:00:00".into(),
         finished: "2026-12-07 09:00:12".into(),
     };
+    // Populate the deterministic share profiles so the sample dashboard shows the Share Profiles tab.
+    results.share_profiles =
+        overshared::share_profile::compute(&results, &overshared::share_profile::NoopEnricher);
 
     let dir = std::path::Path::new(&out);
     let insights = overshared::insights::compute(&results);

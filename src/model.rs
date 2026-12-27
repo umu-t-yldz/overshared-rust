@@ -195,6 +195,57 @@ pub struct ContentMatch {
     pub reason: String,
 }
 
+/// A deterministic, offline per-share "purpose + sensitivity" profile (layer A of the share
+/// profiler). Produced by [`crate::share_profile::compute`] as a strictly-additive post-processing
+/// pass over a [`ScanResults`]; the report layer reads these and never recomputes them. Fields are
+/// plain serde data (strings, not enums) so old and new `results.json` always deserialize —
+/// [`ContentMatch::severity`] sets the precedent. Carries NO secret values, usernames, or file
+/// content: `rationale` holds only pre-redacted signal text (counts, kinds, trustee names).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareProfile {
+    pub computer: String,
+    pub share_name: String,
+    /// Stable kebab-case purpose id (`Purpose::token()`), e.g. `finance`, `vm-images`.
+    pub purpose: String,
+    /// Human-readable purpose label (`Purpose::label()`).
+    pub purpose_label: String,
+    /// Classifier confidence, 0-100.
+    pub confidence: u8,
+    /// Runner-up purpose token when the evidence was close (the 80% rule); omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_purpose: Option<String>,
+    /// Legacy [`crate::fingerprint::classify_share`] label when it was not `UNKNOWN`. The legacy
+    /// `role` vocabulary and the new `purpose` deliberately differ for some shares (e.g. `Finance`
+    /// is legacy "Office documents" but new `finance`); this carries both so neither is lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_role: Option<String>,
+    /// Sensitivity score, 0-100, higher = more sensitive / exposed.
+    pub sensitivity: u8,
+    /// Band label for `sensitivity`: `minimal|low|medium|high|critical`.
+    pub band: String,
+    /// Content (data-at-rest) sub-score, 0-70.
+    pub content_score: u8,
+    /// Exposure (who-can-reach-it) sub-score, 0-30.
+    pub exposure_score: u8,
+    /// Top (<=4) scoring signals as human-readable text, e.g. `"1 plaintext secret (+25)"`.
+    pub rationale: Vec<String>,
+    /// Optional enrichment from an opt-in [`crate::share_profile::ShareEnricher`] backend (a future
+    /// LLM milestone). `None` for the always-on deterministic base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment: Option<Enrichment>,
+}
+
+/// Optional extra labels/notes a [`crate::share_profile::ShareEnricher`] backend attaches to a
+/// [`ShareProfile`]. It can never alter the deterministic purpose or score.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Enrichment {
+    /// Backend name (e.g. `none`, or a future LLM backend id).
+    pub source: String,
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Aggregate results of a full scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanResults {
@@ -207,6 +258,11 @@ pub struct ScanResults {
     /// Content-rule hits (M-v2.2). Serde-default so older `results.json` baselines still load.
     #[serde(default)]
     pub content_matches: Vec<ContentMatch>,
+    /// Per-share purpose + sensitivity profiles (share profiler, layer A). Serde-default +
+    /// omitted-when-empty so a scan that produces no profiles yields byte-identical `results.json`
+    /// and older baselines still deserialize.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_profiles: Vec<ShareProfile>,
     pub started: String,
     pub finished: String,
 }

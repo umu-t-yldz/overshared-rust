@@ -34,6 +34,14 @@ Overall  [�����������������۰�]  100%   (pur
 - [x] Enhancement #1 - BloodHound sensitivity / reachability enrichment
 - [x] Enhancement #2 - standalone exec-summary.html
 - [x] Enhancement #3 - per-domain credentials for --domains-file
+- [x] Enhancement #4 - share profiler (layer A): deterministic, offline, always-on per-share
+  purpose + sensitivity classifier (`src/share_profile.rs`). Strictly additive: `model::ShareProfile`
+  + `ScanResults.share_profiles` (serde default / skip-when-empty), a `share-profiles.csv`
+  (header-only when none) and a data-gated "Share Profiles" HTML tab, all byte-stable when no
+  profiles are produced. Reuses `fingerprint::classify_share` as one evidence input and carries the
+  legacy role alongside the new purpose. Ships a `ShareEnricher` trait + `NoopEnricher` seam (no-op
+  only) ready for a future opt-in LLM backend; the redacted `ShareEvidence` digest carries no secret
+  values / usernames / file content. No new dependencies, no network, Turkish-locale-safe.
 
 ## M6 - remaining / optional (not blocking 1.0 or v2)
 
