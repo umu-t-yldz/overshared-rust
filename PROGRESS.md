@@ -47,11 +47,11 @@ Overall  [�����������������۰�]  100%   (pur
 
 | Milestone | Progress | Bar |
 |---|---|---|
-| **M6** optional / future backlog | 71% | 5 of 7 done (fingerprint base shipped) |
+| **M6** optional / future backlog | 86% | 6 of 7 (only the user-triggered folder rename remains) |
 
 - [x] per-object NTFS ACL parity — pure-Rust SMB2 `QUERY_INFO(SECURITY)`, owner/group/DACL, `--file-acls` (#18); supersedes the libsmbclient/Linux approach, live-verified vs the DC (smlab_da 197 ACEs, smlab_dom graceful, baseline byte-identical)
 - [ ] containerized-Samba integration tests — DECLINED on this box (needs Docker/WSL2 on the DC; discouraged on a domain controller); the live-DC tests cover ACL parity more realistically
-- [~] fingerprinting — BASE DONE (#19): always-on deterministic share purpose + 0-100 sensitivity classifier (`src/share_profile.rs`), live-verified vs the DC (SourceCode critical, Finance$/wwwroot high; rationale shows secret kinds only). REMAINING (optional): opt-in LLM enrichment via the `ShareEnricher` seam — one endpoint client (point at a local ollama/llama.cpp or a BYO endpoint; no embedded ML runtime)
+- [x] fingerprinting — COMPLETE (both layers). BASE (#19): always-on deterministic share purpose + 0-100 sensitivity classifier (`src/share_profile.rs`), live-verified vs the DC (SourceCode critical, Finance$/wwwroot high; rationale shows secret kinds only). LLM LAYER (#20): opt-in `--llm-enrich --llm-endpoint <url>` backend on the `ShareEnricher` seam — hand-rolled HTTP/1.1 client (http via TcpStream, https via native-tls) to any OpenAI-compatible endpoint (local ollama/llama.cpp or BYO remote; no embedded ML runtime), redacted-evidence-only payload, env-only API key, best-effort, off by default. Live-verified vs a local mock endpoint (7 shares enriched, no password in payload, no egress warning for loopback)
 - [ ] local folder rename shareMapper to overShared (fresh session; user will trigger at the end)
 - [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
 - [x] scan-diff HTML dashboard view — `--diff` drift rendered as a "Scan Diff" dashboard tab (added/removed hosts/shares/ACEs/findings/secrets; secrets show location+kind only, never values)
