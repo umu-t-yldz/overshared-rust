@@ -37,7 +37,7 @@ Overall  [�����������������۰�]  100%   (pur
 - [x] Enhancement #4 - share profiler (layer A): deterministic, offline, always-on per-share
   purpose + sensitivity classifier (`src/share_profile.rs`). Strictly additive: `model::ShareProfile`
   + `ScanResults.share_profiles` (serde default / skip-when-empty), a `share-profiles.csv`
-  (header-only when none) and a data-gated "Share Profiles" HTML tab, all byte-stable when no
+  (empty / 0-byte when none) and a data-gated "Share Profiles" HTML tab, all byte-stable when no
   profiles are produced. Reuses `fingerprint::classify_share` as one evidence input and carries the
   legacy role alongside the new purpose. Ships a `ShareEnricher` trait + `NoopEnricher` seam (no-op
   only) ready for a future opt-in LLM backend; the redacted `ShareEvidence` digest carries no secret
@@ -47,11 +47,11 @@ Overall  [�����������������۰�]  100%   (pur
 
 | Milestone | Progress | Bar |
 |---|---|---|
-| **M6** optional / future backlog | 57% | 4 of 7 done |
+| **M6** optional / future backlog | 71% | 5 of 7 done (fingerprint base shipped) |
 
 - [x] per-object NTFS ACL parity — pure-Rust SMB2 `QUERY_INFO(SECURITY)`, owner/group/DACL, `--file-acls` (#18); supersedes the libsmbclient/Linux approach, live-verified vs the DC (smlab_da 197 ACEs, smlab_dom graceful, baseline byte-identical)
 - [ ] containerized-Samba integration tests — DECLINED on this box (needs Docker/WSL2 on the DC; discouraged on a domain controller); the live-DC tests cover ACL parity more realistically
-- [~] fingerprinting — rich local deterministic classifier (always-on base) + optional opt-in LLM enrichment (one endpoint client: point at a local ollama/llama.cpp or a BYO endpoint; no embedded ML runtime)
+- [~] fingerprinting — BASE DONE (#19): always-on deterministic share purpose + 0-100 sensitivity classifier (`src/share_profile.rs`), live-verified vs the DC (SourceCode critical, Finance$/wwwroot high; rationale shows secret kinds only). REMAINING (optional): opt-in LLM enrichment via the `ShareEnricher` seam — one endpoint client (point at a local ollama/llama.cpp or a BYO endpoint; no embedded ML runtime)
 - [ ] local folder rename shareMapper to overShared (fresh session; user will trigger at the end)
 - [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
 - [x] scan-diff HTML dashboard view — `--diff` drift rendered as a "Scan Diff" dashboard tab (added/removed hosts/shares/ACEs/findings/secrets; secrets show location+kind only, never values)
