@@ -356,6 +356,9 @@ mod tests {
             accessed: None,
             interesting: true,
             interest_reason: Some("Config".into()),
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             // Raw bytes present in memory (as a live crawl would have them) — must NOT survive the
             // round-trip through the checkpoint (`content` is `#[serde(skip)]`).
             content: Some(b"secret-bytes".to_vec()),

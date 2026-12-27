@@ -556,6 +556,9 @@ mod tests {
             accessed: None,
             interesting: true,
             interest_reason: Some("Certificate / key".into()),
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         }
     }

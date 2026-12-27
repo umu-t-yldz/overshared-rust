@@ -829,6 +829,11 @@ pub mod create {
     pub const FILE_READ_DATA: u32 = 0x0000_0001;
     pub const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    /// Read the object's security descriptor (DACL/owner/group) — required in DesiredAccess for a
+    /// QUERY_INFO SECURITY on the handle, or the server returns STATUS_ACCESS_DENIED.
+    pub const READ_CONTROL: u32 = 0x0002_0000;
+    /// Read the SACL — needs `SeSecurityPrivilege`; not requested by default (SACL is skipped).
+    pub const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 }
 
 /// `STATUS_NO_MORE_FILES` — end of a directory enumeration.
@@ -1058,6 +1063,85 @@ impl CloseRequest {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// QUERY_INFO (SECURITY)  (MS-SMB2 2.2.37 / 2.2.38) — per-object security descriptors
+// ---------------------------------------------------------------------------------------------
+
+/// `InfoType` values for QUERY_INFO (2.2.37). Only SECURITY is used here.
+pub mod info_type {
+    pub const FILE: u8 = 0x01;
+    pub const FILESYSTEM: u8 = 0x02;
+    pub const SECURITY: u8 = 0x03;
+    pub const QUOTA: u8 = 0x04;
+}
+
+/// `AdditionalInformation` flags for a SECURITY query (MS-DTYP SECURITY_INFORMATION).
+pub mod secinfo {
+    pub const OWNER: u32 = 0x0000_0001;
+    pub const GROUP: u32 = 0x0000_0002;
+    pub const DACL: u32 = 0x0000_0004;
+    pub const SACL: u32 = 0x0000_0008;
+}
+
+/// `STATUS_BUFFER_TOO_SMALL` — the requested OutputBufferLength was too small for the SD; retry
+/// once with a larger buffer (MS-SMB2 3.3.5.20.3).
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+
+/// QUERY_INFO request for a security descriptor (2.2.37). Fixed part is 40 bytes; StructureSize is
+/// announced as 41 (the SMB2 "+1 mandatory buffer byte" convention), matching CREATE/READ above.
+pub struct QueryInfoSecurityRequest {
+    pub file_id: FileId,
+    pub additional_information: u32,
+    pub output_buffer_length: u32,
+}
+
+impl QueryInfoSecurityRequest {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u16(41); // StructureSize
+        w.u8(info_type::SECURITY); // InfoType = 0x03
+        w.u8(0); // FileInfoClass = 0 (unused for SECURITY)
+        w.u32(self.output_buffer_length); // OutputBufferLength
+        w.u16(0); // InputBufferOffset
+        w.u16(0); // Reserved
+        w.u32(0); // InputBufferLength
+        w.u32(self.additional_information); // AdditionalInformation (OWNER|GROUP|DACL)
+        w.u32(0); // Flags
+        w.bytes(&self.file_id); // FileId
+        w.u8(0); // mandatory 1-byte buffer (StructureSize 41 = 40 fixed + 1)
+    }
+}
+
+/// Parse a QUERY_INFO response (2.2.38) → `(status, output_bytes)`. Both the success response and
+/// the SMB2 ERROR response carry StructureSize 9, so — unlike IOCTL — the two are told apart by the
+/// header status: a non-SUCCESS status is an ERROR response with no SD payload (e.g.
+/// STATUS_BUFFER_TOO_SMALL / STATUS_ACCESS_DENIED), surfaced so the caller can branch.
+pub fn parse_query_info_output(msg: &[u8]) -> Result<(u32, Vec<u8>)> {
+    let mut r = Reader::new(msg);
+    let hdr = Header::parse(&mut r)?;
+    let ssize = r.u16()?;
+    if ssize != 9 {
+        return Err(WireError::BadStructureSize {
+            got: ssize,
+            expected: 9,
+        });
+    }
+    if hdr.status != status::SUCCESS {
+        // ERROR response (also StructureSize 9): no query output; reason is the header status.
+        return Ok((hdr.status, Vec::new()));
+    }
+    let out_off = r.u16()? as usize;
+    let out_len = r.u32()? as usize;
+    let full = r.full();
+    let output = if out_len == 0 {
+        Vec::new()
+    } else {
+        full.get(out_off..out_off + out_len)
+            .ok_or(WireError::OutOfBounds("query-info output buffer"))?
+            .to_vec()
+    };
+    Ok((hdr.status, output))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,6 +1287,62 @@ mod tests {
         assert_eq!(b.len(), 36 + 8); // fixed 36 + 4 dialects, no contexts
                                      // ClientStartTime slot (offset 28, 8 bytes) is zero.
         assert_eq!(&b[28..36], &[0u8; 8]);
+    }
+
+    #[test]
+    fn query_info_security_request_encode() {
+        let req = QueryInfoSecurityRequest {
+            file_id: [0xAB; 16],
+            additional_information: secinfo::OWNER | secinfo::GROUP | secinfo::DACL,
+            output_buffer_length: 65536,
+        };
+        let mut w = Writer::new();
+        req.encode(&mut w);
+        let b = w.into_vec();
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 41); // StructureSize
+        assert_eq!(b[2], info_type::SECURITY); // InfoType = 0x03
+        assert_eq!(b[3], 0); // FileInfoClass
+        assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), 65536); // OutputBufferLength
+        assert_eq!(u16::from_le_bytes([b[8], b[9]]), 0); // InputBufferOffset
+        assert_eq!(u32::from_le_bytes([b[12], b[13], b[14], b[15]]), 0); // InputBufferLength
+        assert_eq!(u32::from_le_bytes([b[16], b[17], b[18], b[19]]), 0x07); // AdditionalInformation
+        assert_eq!(u32::from_le_bytes([b[20], b[21], b[22], b[23]]), 0); // Flags
+        assert_eq!(&b[24..40], &[0xAB; 16]); // FileId
+        assert_eq!(b.len(), 41); // 40 fixed + 1 mandatory buffer byte
+    }
+
+    #[test]
+    fn query_info_output_parse_ok_and_error() {
+        // OK response (StructureSize 9) carrying a 4-byte SD at an offset.
+        let mut w = Writer::new();
+        let mut hdr = Header::request(Command::QueryInfo, 3);
+        hdr.flags = flags::SERVER_TO_REDIR;
+        hdr.status = status::SUCCESS;
+        hdr.encode(&mut w);
+        let body_start = w.len(); // 64
+        let sd = [0x01u8, 0x00, 0x04, 0x80];
+        let out_off = body_start + 8; // after the 8-byte fixed response body
+        w.u16(9); // StructureSize
+        w.u16(out_off as u16); // OutputBufferOffset (from header start)
+        w.u32(sd.len() as u32); // OutputBufferLength
+        assert_eq!(w.len(), out_off);
+        w.bytes(&sd);
+        let (status, output) = parse_query_info_output(&w.into_vec()).unwrap();
+        assert_eq!(status, status::SUCCESS);
+        assert_eq!(output, sd);
+
+        // ERROR response (also StructureSize 9): distinguished by a non-success header status.
+        let mut e = Writer::new();
+        let mut ehdr = Header::request(Command::QueryInfo, 4);
+        ehdr.flags = flags::SERVER_TO_REDIR;
+        ehdr.status = STATUS_BUFFER_TOO_SMALL;
+        ehdr.encode(&mut e);
+        e.u16(9); // StructureSize
+        e.u16(0); // ErrorContextCount/Reserved
+        e.u32(0); // ByteCount
+        let (status, output) = parse_query_info_output(&e.into_vec()).unwrap();
+        assert_eq!(status, STATUS_BUFFER_TOO_SMALL);
+        assert!(output.is_empty());
     }
 
     #[test]

@@ -55,6 +55,40 @@ pub fn parse_sid(b: &[u8], o: usize) -> Result<(String, usize), SdError> {
     Ok((s, p - o))
 }
 
+/// A parsed self-relative SECURITY_DESCRIPTOR: owner/group SIDs (as strings, when present) plus the
+/// DACL. Owner/group are `None` when the descriptor's OffsetOwner/OffsetGroup are zero.
+#[derive(Debug, Clone, Default)]
+pub struct SecurityDescriptor {
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub dacl: Vec<Ace>,
+}
+
+/// Parse a full self-relative security descriptor (owner + group + DACL). Additive sibling of
+/// [`parse_dacl`]: both decode the DACL through the same shared path, so an identical input yields
+/// an identical `Vec<Ace>`.
+pub fn parse_security_descriptor(sd: &[u8]) -> Result<SecurityDescriptor, SdError> {
+    if sd.len() < 20 {
+        return Err(SdError::Short);
+    }
+    let control = u16le(sd, 2)?;
+    let off_owner = u32le(sd, 4)? as usize;
+    let off_group = u32le(sd, 8)? as usize;
+    let off_dacl = u32le(sd, 16)? as usize;
+    let owner = if off_owner != 0 {
+        Some(parse_sid(sd, off_owner)?.0)
+    } else {
+        None
+    };
+    let group = if off_group != 0 {
+        Some(parse_sid(sd, off_group)?.0)
+    } else {
+        None
+    };
+    let dacl = parse_dacl_at(sd, control, off_dacl)?;
+    Ok(SecurityDescriptor { owner, group, dacl })
+}
+
 /// Parse the DACL out of a self-relative security descriptor.
 pub fn parse_dacl(sd: &[u8]) -> Result<Vec<Ace>, SdError> {
     if sd.len() < 20 {
@@ -62,6 +96,12 @@ pub fn parse_dacl(sd: &[u8]) -> Result<Vec<Ace>, SdError> {
     }
     let control = u16le(sd, 2)?;
     let dacl_off = u32le(sd, 16)? as usize;
+    parse_dacl_at(sd, control, dacl_off)
+}
+
+/// Shared DACL walk: given the descriptor control word and the DACL offset, decode the allow/deny
+/// ACEs. Used by both [`parse_dacl`] and [`parse_security_descriptor`].
+fn parse_dacl_at(sd: &[u8], control: u16, dacl_off: usize) -> Result<Vec<Ace>, SdError> {
     if control & SE_DACL_PRESENT == 0 || dacl_off == 0 {
         return Ok(Vec::new()); // no DACL present => (NULL DACL) no explicit entries
     }
@@ -170,6 +210,63 @@ pub fn mask_to_right(mask: u32) -> &'static str {
     }
 }
 
+/// Map an NTFS (per-object / file-system) access mask to a Windows-Explorer-style right. Richer
+/// than [`mask_to_right`] (the share-level bucket), and kept separate so the share path and its
+/// KATs are untouched. Generic rights (`GENERIC_READ`/`WRITE`/`EXECUTE`/`ALL`) are first expanded
+/// into their file-specific equivalents, then the four generic bits are cleared, then the mask is
+/// classified most-privileged-first with a `(mask & TIER) == TIER` containment test. `is_dir`
+/// relabels the Read+Execute tier as `List` for a directory.
+pub fn mask_to_right_ntfs(mask: u32, is_dir: bool) -> &'static str {
+    // Generic-access bits (MS-DTYP ACCESS_MASK) and their file-object mappings.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    let mut m = mask;
+    if m & GENERIC_READ != 0 {
+        m |= FILE_GENERIC_READ;
+    }
+    if m & GENERIC_WRITE != 0 {
+        m |= FILE_GENERIC_WRITE;
+    }
+    if m & GENERIC_EXECUTE != 0 {
+        m |= FILE_GENERIC_EXECUTE;
+    }
+    if m & GENERIC_ALL != 0 {
+        m |= FILE_ALL_ACCESS;
+    }
+    m &= !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL);
+
+    // Right tiers, most-privileged first (matches Windows' "effective permissions" buckets).
+    const FULL_CONTROL: u32 = 0x001F_01FF;
+    const MODIFY: u32 = 0x0003_01BF;
+    const READ_AND_EXECUTE: u32 = 0x0012_00A9;
+    const READ: u32 = 0x0012_0089;
+    const WRITE: u32 = 0x0012_0116;
+    if m & FULL_CONTROL == FULL_CONTROL {
+        "FullControl"
+    } else if m & MODIFY == MODIFY {
+        "Modify"
+    } else if m & READ_AND_EXECUTE == READ_AND_EXECUTE {
+        if is_dir {
+            "List"
+        } else {
+            "ReadAndExecute"
+        }
+    } else if m & READ == READ {
+        "Read"
+    } else if m & WRITE == WRITE {
+        "Write"
+    } else {
+        "Special"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +308,79 @@ mod tests {
         assert!(aces[0].allow);
         assert_eq!(mask_to_right(aces[0].mask), "Full Control");
         assert_eq!(well_known_name(&aces[0].sid), Some("Everyone"));
+
+        // The full-descriptor parse of the same bytes yields owner/group None (OffsetOwner/Group = 0)
+        // and the identical DACL the thin `parse_dacl` wrapper produces.
+        let sdx = parse_security_descriptor(&sd).unwrap();
+        assert_eq!(sdx.owner, None);
+        assert_eq!(sdx.group, None);
+        assert_eq!(sdx.dacl, aces);
+    }
+
+    #[test]
+    fn parse_security_descriptor_reads_owner_group_and_dacl() {
+        // Self-relative SD with non-zero OffsetOwner/OffsetGroup, a zero SACL, and a one-ACE DACL.
+        // Layout: 20-byte header, owner SID @20, group SID @32, DACL @60.
+        let mut sd = vec![1u8, 0]; // Revision, Sbz1
+        sd.extend_from_slice(&SE_DACL_PRESENT.to_le_bytes()); // Control
+        sd.extend_from_slice(&20u32.to_le_bytes()); // OffsetOwner
+        sd.extend_from_slice(&32u32.to_le_bytes()); // OffsetGroup
+        sd.extend_from_slice(&0u32.to_le_bytes()); // OffsetSacl (none)
+        sd.extend_from_slice(&60u32.to_le_bytes()); // OffsetDacl
+        assert_eq!(sd.len(), 20);
+        // Owner SID S-1-5-18 (SYSTEM): rev1, subcount1, auth=5, sub=18 → 12 bytes.
+        sd.push(1);
+        sd.push(1);
+        sd.extend_from_slice(&[0, 0, 0, 0, 0, 5]);
+        sd.extend_from_slice(&18u32.to_le_bytes());
+        assert_eq!(sd.len(), 32);
+        // Group SID S-1-5-21-1-2-3-513: rev1, subcount5, auth=5 → 8 + 5*4 = 28 bytes.
+        sd.push(1);
+        sd.push(5);
+        sd.extend_from_slice(&[0, 0, 0, 0, 0, 5]);
+        for s in [21u32, 1, 2, 3, 513] {
+            sd.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(sd.len(), 60);
+        // DACL @60: one allow ACE for Everyone (S-1-1-0), full access.
+        let dacl_size = 8 + 20u16;
+        sd.push(2); // AclRevision
+        sd.push(0);
+        sd.extend_from_slice(&dacl_size.to_le_bytes());
+        sd.extend_from_slice(&1u16.to_le_bytes()); // AceCount
+        sd.extend_from_slice(&0u16.to_le_bytes()); // Sbz2
+        sd.push(ACE_ALLOWED);
+        sd.push(0);
+        sd.extend_from_slice(&20u16.to_le_bytes());
+        sd.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
+        sd.push(1);
+        sd.push(1);
+        sd.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        sd.extend_from_slice(&0u32.to_le_bytes());
+
+        let parsed = parse_security_descriptor(&sd).unwrap();
+        assert_eq!(parsed.owner.as_deref(), Some("S-1-5-18"));
+        assert_eq!(parsed.group.as_deref(), Some("S-1-5-21-1-2-3-513"));
+        assert_eq!(parsed.dacl.len(), 1);
+        assert_eq!(parsed.dacl[0].sid, "S-1-1-0");
+        assert!(parsed.dacl[0].allow);
+        // The thin `parse_dacl` wrapper over the same bytes returns the identical Vec<Ace>.
+        assert_eq!(parse_dacl(&sd).unwrap(), parsed.dacl);
+    }
+
+    #[test]
+    fn mask_to_right_ntfs_buckets() {
+        assert_eq!(mask_to_right_ntfs(0x001F_01FF, false), "FullControl");
+        assert_eq!(mask_to_right_ntfs(0x0003_01BF, false), "Modify");
+        assert_eq!(mask_to_right_ntfs(0x0012_00A9, false), "ReadAndExecute");
+        assert_eq!(mask_to_right_ntfs(0x0012_00A9, true), "List"); // dir relabel
+        assert_eq!(mask_to_right_ntfs(0x0012_0089, false), "Read");
+        assert_eq!(mask_to_right_ntfs(0x0012_0116, false), "Write"); // FILE_GENERIC_WRITE
+                                                                     // Generic rights expand before classification.
+        assert_eq!(mask_to_right_ntfs(0x8000_0000, false), "Read"); // GENERIC_READ
+        assert_eq!(mask_to_right_ntfs(0x4000_0000, false), "Write"); // GENERIC_WRITE -> FILE_GENERIC_WRITE
+        assert_eq!(mask_to_right_ntfs(0x1000_0000, false), "FullControl"); // GENERIC_ALL
+        assert_eq!(mask_to_right_ntfs(0x0000_0001, false), "Special"); // junk / unclassifiable
     }
 
     #[test]

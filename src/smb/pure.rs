@@ -6,7 +6,7 @@
 //! SIDs are shown as friendly names where well known, else as `S-1-…` strings.
 
 use crate::crawl::{CrawlConfig, InterestingMatcher};
-use crate::model::{AccessType, FileEntry, Share, ShareAcl};
+use crate::model::{AccessType, FileEntry, NtfsAce, Share, ShareAcl};
 use crate::secrets::DEFAULT_MAX_SECRET_FILE;
 use crate::smb::ShareEnumerator;
 use sm_auth::Credential;
@@ -15,7 +15,7 @@ use sm_smb::client::{
     crawl_host, crawl_host_kerberos, enumerate_host, enumerate_host_kerberos, CrawledEntry,
     EnumeratedShare,
 };
-use sm_smb::sd::{mask_to_right, well_known_name};
+use sm_smb::sd::{mask_to_right, mask_to_right_ntfs, well_known_name};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -135,6 +135,7 @@ pub fn crawl_host_files(
             &targets,
             cfg.max_depth,
             cfg.max_files_per_share,
+            cfg.want_acls,
             read_if,
         ))
         .map_err(|e| anyhow::anyhow!("{host}: {e}"))?;
@@ -184,6 +185,7 @@ pub fn crawl_host_files_kerberos(
             &targets,
             cfg.max_depth,
             cfg.max_files_per_share,
+            cfg.want_acls,
             read_if,
         ))
         .map_err(|e| anyhow::anyhow!("{host}: {e}"))?;
@@ -198,18 +200,48 @@ pub fn crawl_host_files_kerberos(
 fn map_entry(host: &str, e: CrawledEntry, matcher: &InterestingMatcher) -> FileEntry {
     let name = base_name(&e.rel_path).to_string();
     let interest = if e.is_dir { None } else { matcher.check(&name) };
+    let is_dir = e.is_dir;
+    // Owner/group carry an LSAT-resolved name (or a raw SID when unresolved); map a bare SID to its
+    // friendly well-known name, else show it as-is — the same precedence `map_share` uses.
+    let resolve = |s: String| well_known_name(&s).map(|n| n.to_string()).unwrap_or(s);
+    let ntfs_acls = e
+        .acls
+        .iter()
+        .map(|a| NtfsAce {
+            identity: a
+                .name
+                .clone()
+                .or_else(|| well_known_name(&a.sid).map(|n| n.to_string()))
+                .unwrap_or_else(|| a.sid.clone()),
+            permissions: mask_to_right_ntfs(a.mask, is_dir).to_string(),
+            access_type: if a.allow {
+                AccessType::Allow
+            } else {
+                AccessType::Deny
+            },
+            sid: if a.sid.is_empty() {
+                None
+            } else {
+                Some(a.sid.clone())
+            },
+            access_mask: Some(a.mask),
+        })
+        .collect();
     FileEntry {
         computer: host.to_string(),
         share_name: e.share.clone(),
         unc_path: format!("\\\\{host}\\{}\\{}", e.share, e.rel_path),
         relative_path: e.rel_path,
-        is_dir: e.is_dir,
+        is_dir,
         size: e.size,
         created: None,
         modified: None,
         accessed: None,
         interesting: interest.is_some(),
         interest_reason: interest,
+        owner: e.owner.map(resolve),
+        group: e.group.map(resolve),
+        ntfs_acls,
         content: e.content,
     }
 }
@@ -392,6 +424,9 @@ mod tests {
                 is_dir: false,
                 size: 42,
                 content: Some(b"<configuration/>".to_vec()),
+                owner: None,
+                group: None,
+                acls: Vec::new(),
             },
             &m,
         );
@@ -405,6 +440,8 @@ mod tests {
         assert!(f.interesting); // web.config is a known sensitive file
         assert!(f.interest_reason.is_some());
         assert_eq!(f.content.as_deref(), Some(b"<configuration/>".as_slice()));
+        // No ACL data collected -> owner/group/ntfs_acls stay empty (byte-stable default crawl).
+        assert!(f.owner.is_none() && f.group.is_none() && f.ntfs_acls.is_empty());
     }
 
     #[test]
@@ -418,6 +455,9 @@ mod tests {
                 is_dir: true,
                 size: 0,
                 content: None,
+                owner: None,
+                group: None,
+                acls: Vec::new(),
             },
             &m,
         );
@@ -425,6 +465,52 @@ mod tests {
         assert!(!f.interesting);
         assert!(f.interest_reason.is_none());
         assert!(f.content.is_none());
+    }
+
+    #[test]
+    fn maps_ntfs_acls_owner_group_and_identity_precedence() {
+        use sm_smb::sd::Ace;
+        let m = InterestingMatcher::default();
+        let f = map_entry(
+            "FS01",
+            CrawledEntry {
+                share: "Finance".into(),
+                rel_path: "reports\\q4.xlsx".into(),
+                is_dir: false,
+                size: 10,
+                content: None,
+                // owner already LSAT-resolved; group a bare well-known SID.
+                owner: Some("LAB\\Administrator".into()),
+                group: Some("S-1-5-18".into()),
+                acls: vec![
+                    Ace {
+                        sid: "S-1-1-0".into(),
+                        mask: 0x001F_01FF,
+                        allow: true,
+                        name: None,
+                    }, // Everyone / FullControl (well-known fallback)
+                    Ace {
+                        sid: "S-1-5-21-1-2-3-1126".into(),
+                        mask: 0x0012_0089,
+                        allow: false,
+                        name: Some("LAB\\devs".into()),
+                    }, // LSAT name wins; deny Read
+                ],
+            },
+            &m,
+        );
+        // owner kept as the LSAT name; group's well-known SID resolved to a friendly name.
+        assert_eq!(f.owner.as_deref(), Some("LAB\\Administrator"));
+        assert_eq!(f.group.as_deref(), Some("SYSTEM"));
+        assert_eq!(f.ntfs_acls.len(), 2);
+        assert_eq!(f.ntfs_acls[0].identity, "Everyone");
+        assert_eq!(f.ntfs_acls[0].permissions, "FullControl");
+        assert_eq!(f.ntfs_acls[0].access_type, AccessType::Allow);
+        assert_eq!(f.ntfs_acls[0].sid.as_deref(), Some("S-1-1-0"));
+        assert_eq!(f.ntfs_acls[0].access_mask, Some(0x001F_01FF));
+        assert_eq!(f.ntfs_acls[1].identity, "LAB\\devs"); // LSAT name over raw SID
+        assert_eq!(f.ntfs_acls[1].permissions, "Read");
+        assert_eq!(f.ntfs_acls[1].access_type, AccessType::Deny);
     }
 
     #[test]

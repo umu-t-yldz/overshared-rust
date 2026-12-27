@@ -115,6 +115,23 @@ pub struct Finding {
     pub reason: String,
 }
 
+/// A single per-object NTFS access-control entry (file/directory DACL), from a `--file-acls` crawl.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NtfsAce {
+    /// Trustee / principal, e.g. `Everyone`, `DEMO\\Domain Users`, or a raw SID when unresolved.
+    pub identity: String,
+    /// Human-readable NTFS right, e.g. `FullControl`, `Modify`, `ReadAndExecute`, `Write`.
+    pub permissions: String,
+    pub access_type: AccessType,
+    /// Raw trustee SID (`S-1-5-...`) when the backend resolved one. Optional + omitted-when-absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// Raw access mask of the ACE, a precise superset of the `permissions` bucket. Optional +
+    /// omitted-when-absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mask: Option<u32>,
+}
+
 /// A file or folder found while crawling a readable share.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -129,6 +146,17 @@ pub struct FileEntry {
     pub accessed: Option<String>,
     pub interesting: bool,
     pub interest_reason: Option<String>,
+    /// NTFS owner principal (resolved name / well-known / raw SID). Populated only by a `--file-acls`
+    /// crawl; serde-default + omitted-when-absent so existing `results.json` stays byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// NTFS group principal (see `owner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Per-object NTFS DACL. Empty unless a `--file-acls` crawl collected it; serde-default +
+    /// omitted-when-empty so existing `results.json` stays byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ntfs_acls: Vec<NtfsAce>,
     /// File bytes read over the SMB session during a pure-Rust crawl, so secret parsing works for
     /// a remote / pass-the-hash identity that has no OS UNC session to this host. `None` for
     /// OS-UNC and local crawls (those read from `unc_path` on demand). Never serialized into

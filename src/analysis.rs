@@ -499,6 +499,9 @@ mod tests {
             accessed: None,
             interesting: false,
             interest_reason: None,
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         }
     }

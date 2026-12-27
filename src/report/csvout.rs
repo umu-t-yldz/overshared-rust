@@ -118,11 +118,58 @@ fn file_row(f: &FileEntry) -> FileRow<'_> {
     }
 }
 
-/// All files/folders found while crawling.
+/// File row with the NTFS owner/group columns appended (`--file-acls` crawls only).
+#[derive(Serialize)]
+struct FileRowAcl<'a> {
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    relative_path: Cow<'a, str>,
+    is_dir: bool,
+    size: u64,
+    created: &'a str,
+    modified: &'a str,
+    accessed: &'a str,
+    interesting: bool,
+    interest_reason: Cow<'a, str>,
+    owner: Cow<'a, str>,
+    group: Cow<'a, str>,
+}
+
+fn file_row_acl(f: &FileEntry) -> FileRowAcl<'_> {
+    FileRowAcl {
+        computer: csv_sanitize(&f.computer),
+        share_name: csv_sanitize(&f.share_name),
+        relative_path: csv_sanitize(&f.relative_path),
+        is_dir: f.is_dir,
+        size: f.size,
+        created: f.created.as_deref().unwrap_or(""),
+        modified: f.modified.as_deref().unwrap_or(""),
+        accessed: f.accessed.as_deref().unwrap_or(""),
+        interesting: f.interesting,
+        interest_reason: csv_sanitize(f.interest_reason.as_deref().unwrap_or("")),
+        owner: csv_sanitize(f.owner.as_deref().unwrap_or("")),
+        group: csv_sanitize(f.group.as_deref().unwrap_or("")),
+    }
+}
+
+/// Whether any crawled file carries NTFS owner/group data (i.e. a `--file-acls` run). When false,
+/// the file CSVs omit the owner/group columns so default-run output is byte-for-byte unchanged.
+fn has_ntfs_owner_group(files: &[FileEntry]) -> bool {
+    files.iter().any(|f| f.owner.is_some() || f.group.is_some())
+}
+
+/// All files/folders found while crawling. Gains owner/group columns only when a `--file-acls`
+/// crawl populated them (otherwise byte-identical to the pre-feature output).
 pub fn write_files(path: &Path, files: &[FileEntry]) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_path(path)?;
-    for f in files {
-        w.serialize(file_row(f))?;
+    if has_ntfs_owner_group(files) {
+        for f in files {
+            w.serialize(file_row_acl(f))?;
+        }
+    } else {
+        for f in files {
+            w.serialize(file_row(f))?;
+        }
     }
     w.flush()?;
     Ok(())
@@ -131,8 +178,47 @@ pub fn write_files(path: &Path, files: &[FileEntry]) -> anyhow::Result<()> {
 /// Only the interesting files.
 pub fn write_interesting(path: &Path, files: &[FileEntry]) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_path(path)?;
-    for f in files.iter().filter(|f| f.interesting) {
-        w.serialize(file_row(f))?;
+    if has_ntfs_owner_group(files) {
+        for f in files.iter().filter(|f| f.interesting) {
+            w.serialize(file_row_acl(f))?;
+        }
+    } else {
+        for f in files.iter().filter(|f| f.interesting) {
+            w.serialize(file_row(f))?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct NtfsAclRow<'a> {
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    relative_path: Cow<'a, str>,
+    identity: Cow<'a, str>,
+    permissions: Cow<'a, str>,
+    access_type: String,
+    sid: Cow<'a, str>,
+}
+
+/// Long-format per-object NTFS ACLs (`--file-acls`): one row per [`crate::model::NtfsAce`], modeled
+/// on [`write_acls`]. Header-only/empty when there are no NTFS ACEs (like `write_secrets`), so a
+/// default run produces an empty file and existing artifacts stay byte-identical.
+pub fn write_ntfs_acls(path: &Path, files: &[FileEntry]) -> anyhow::Result<()> {
+    let mut w = csv::Writer::from_path(path)?;
+    for f in files {
+        for a in &f.ntfs_acls {
+            w.serialize(NtfsAclRow {
+                computer: csv_sanitize(&f.computer),
+                share_name: csv_sanitize(&f.share_name),
+                relative_path: csv_sanitize(&f.relative_path),
+                identity: csv_sanitize(&a.identity),
+                permissions: csv_sanitize(&a.permissions),
+                access_type: a.access_type.to_string(),
+                sid: csv_sanitize(a.sid.as_deref().unwrap_or("")),
+            })?;
+        }
     }
     w.flush()?;
     Ok(())

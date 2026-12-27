@@ -284,6 +284,9 @@ mod tests {
             accessed: None,
             interesting: true,
             interest_reason: Some("web.config".into()),
+            owner: None,
+            group: None,
+            ntfs_acls: Vec::new(),
             content: None,
         });
         r.secrets.push(SecretFinding {
