@@ -261,6 +261,29 @@ pub struct Cli {
     /// A missing baseline is skipped (not an error).
     #[arg(long, value_name = "PATH")]
     pub diff: Option<PathBuf>,
+
+    /// Opt-in: enrich finished share profiles via an OpenAI-compatible chat-completions endpoint
+    /// (local ollama/llama.cpp, or a BYO remote). OFF by default; the default build makes no network
+    /// calls. Only REDACTED share evidence (names/paths/counts — never secret values or content) is
+    /// sent. The API key, if any, comes from the OVERSHARED_LLM_API_KEY env var, never a flag.
+    #[arg(long, default_value_t = false)]
+    pub llm_enrich: bool,
+
+    /// Endpoint base URL for --llm-enrich (e.g. http://127.0.0.1:11434 or https://api.example/v1).
+    #[arg(long, value_name = "URL")]
+    pub llm_endpoint: Option<String>,
+
+    /// Model name to request with --llm-enrich (must match the served model).
+    #[arg(long, value_name = "NAME", default_value = "gpt-4o-mini")]
+    pub llm_model: String,
+
+    /// Per-request connect/read/write timeout in seconds for --llm-enrich.
+    #[arg(long, default_value_t = 30)]
+    pub llm_timeout: u64,
+
+    /// Cap on how many shares to enrich with --llm-enrich (bounds cost), in scan order.
+    #[arg(long, default_value_t = 40)]
+    pub llm_max_shares: usize,
 }
 
 impl Cli {
@@ -274,6 +297,18 @@ impl Cli {
     /// unless a domain supplies its own credentials in the file. A no-op unless `--domains-file` is
     /// set.
     pub fn validate(&self) -> anyhow::Result<()> {
+        // Opt-in LLM enrichment needs an endpoint. Checked BEFORE the --domains-file early return so
+        // it always runs, regardless of which scan mode is selected. (The endpoint URL FORMAT is
+        // validated later in `enrich_llm::LlmEnricher::new`, whose failure is non-fatal.)
+        if self.llm_enrich && self.llm_endpoint.is_none() {
+            anyhow::bail!("--llm-enrich requires --llm-endpoint <url>");
+        }
+        // A zero timeout makes `connect_timeout` / `set_read_timeout` error, silently disabling all
+        // enrichment, so reject it outright. Kept above the --domains-file early return so it fires
+        // regardless of scan mode.
+        if self.llm_enrich && self.llm_timeout == 0 {
+            anyhow::bail!("--llm-timeout must be at least 1 second");
+        }
         if self.domains_file.is_none() {
             return Ok(());
         }
@@ -319,5 +354,64 @@ impl Cli {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn llm_enrich_requires_endpoint_even_without_domains_file() {
+        // The check is hoisted ABOVE the --domains-file early return, so it fires on a plain run.
+        let cli = Cli::try_parse_from(["overshared", "--target", "fs01", "--llm-enrich"]).unwrap();
+        let err = cli.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--llm-enrich requires --llm-endpoint"),
+            "message was: {err}"
+        );
+    }
+
+    #[test]
+    fn llm_enrich_with_endpoint_validates() {
+        let cli = Cli::try_parse_from([
+            "overshared",
+            "--target",
+            "fs01",
+            "--llm-enrich",
+            "--llm-endpoint",
+            "http://127.0.0.1:11434",
+        ])
+        .unwrap();
+        assert!(cli.validate().is_ok());
+    }
+
+    #[test]
+    fn llm_disabled_needs_no_endpoint() {
+        let cli = Cli::try_parse_from(["overshared", "--target", "fs01"]).unwrap();
+        assert!(cli.validate().is_ok());
+    }
+
+    #[test]
+    fn llm_enrich_rejects_zero_timeout() {
+        let cli = Cli::try_parse_from([
+            "overshared",
+            "--target",
+            "fs01",
+            "--llm-enrich",
+            "--llm-endpoint",
+            "http://127.0.0.1:11434",
+            "--llm-timeout",
+            "0",
+        ])
+        .unwrap();
+        let err = cli.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--llm-timeout must be at least 1 second"),
+            "message was: {err}"
+        );
     }
 }

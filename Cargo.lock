@@ -1043,6 +1043,7 @@ dependencies = [
  "env_logger",
  "ldap3",
  "log",
+ "native-tls",
  "pavao",
  "rayon",
  "serde",

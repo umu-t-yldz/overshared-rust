@@ -241,10 +241,40 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Deterministic, offline per-share purpose + sensitivity profiles (share profiler, layer A).
-    // Pure post-processing with no I/O; always on. The `NoopEnricher` seam is the single call site
-    // a future opt-in LLM backend would replace. Runs before the diff-baseline load and
-    // `insights::compute` so the profiles are part of `results` everywhere downstream.
-    results.share_profiles = share_profile::compute(&results, &share_profile::NoopEnricher);
+    // Pure post-processing with no I/O; the deterministic base is always on. Runs before the
+    // diff-baseline load and `insights::compute` so the profiles are part of `results` everywhere
+    // downstream.
+    //
+    // By default the `NoopEnricher` is used: no evidence digest is built and no `enrichment` is
+    // attached, so output stays byte-identical to the deterministic base. With `--llm-enrich` the
+    // opt-in LLM backend is used instead. The API key is read ONLY from the OVERSHARED_LLM_API_KEY
+    // env var here — never a CLI flag, never logged (we log only presence/absence, not the value).
+    // A bad --llm-endpoint is a config error (not scan-time): we warn and fall back to the base.
+    if cli.llm_enrich {
+        let api_key = std::env::var("OVERSHARED_LLM_API_KEY").ok();
+        let key_state = if api_key.is_some() { "present" } else { "none" };
+        let cfg = overshared::enrich_llm::LlmConfig {
+            endpoint: cli.llm_endpoint.clone().expect("validated present"),
+            model: cli.llm_model.clone(),
+            api_key,
+            timeout: Duration::from_secs(cli.llm_timeout),
+            max_shares: cli.llm_max_shares,
+            max_tokens: 256,
+        };
+        match overshared::enrich_llm::LlmEnricher::new(cfg) {
+            Ok(enricher) => {
+                info!("LLM share enrichment enabled (API key {key_state})");
+                results.share_profiles = share_profile::compute(&results, &enricher);
+            }
+            Err(e) => {
+                warn!("LLM enrichment disabled (bad --llm-endpoint: {e}); deterministic base only");
+                results.share_profiles =
+                    share_profile::compute(&results, &share_profile::NoopEnricher);
+            }
+        }
+    } else {
+        results.share_profiles = share_profile::compute(&results, &share_profile::NoopEnricher);
+    }
     if !results.share_profiles.is_empty() {
         info!("{} share profile(s)", results.share_profiles.len());
     }
