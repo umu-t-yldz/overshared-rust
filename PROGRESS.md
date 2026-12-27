@@ -39,12 +39,12 @@ Overall  [�����������������۰�]  100%   (pur
 
 | Milestone | Progress | Bar |
 |---|---|---|
-| **M6** optional / future backlog | 43% | 3 of 7 done |
+| **M6** optional / future backlog | 57% | 4 of 7 done |
 
-- [ ] libsmbclient backend to full ACL parity (Linux)
-- [ ] containerized-Samba integration tests
-- [ ] LLM fingerprinting (optional llm feature)
-- [ ] local folder rename shareMapper to overShared (fresh session)
+- [x] per-object NTFS ACL parity — pure-Rust SMB2 `QUERY_INFO(SECURITY)`, owner/group/DACL, `--file-acls` (#18); supersedes the libsmbclient/Linux approach, live-verified vs the DC (smlab_da 197 ACEs, smlab_dom graceful, baseline byte-identical)
+- [ ] containerized-Samba integration tests — DECLINED on this box (needs Docker/WSL2 on the DC; discouraged on a domain controller); the live-DC tests cover ACL parity more realistically
+- [~] fingerprinting — rich local deterministic classifier (always-on base) + optional opt-in LLM enrichment (one endpoint client: point at a local ollama/llama.cpp or a BYO endpoint; no embedded ML runtime)
+- [ ] local folder rename shareMapper to overShared (fresh session; user will trigger at the end)
 - [x] BloodHound styling for the custom OverShared kinds — `--bloodhound` also emits `bloodhound-custom-nodes.json` (the `POST /api/v2/custom-nodes` body: Font Awesome icon/color per NODE kind)
 - [x] scan-diff HTML dashboard view — `--diff` drift rendered as a "Scan Diff" dashboard tab (added/removed hosts/shares/ACEs/findings/secrets; secrets show location+kind only, never values)
 - [x] TOML scan-profile config — `--config <file>` loads a `[scan]` TOML profile of non-secret tuning options (explicit CLI > profile > default, via clap `ValueSource`; credential/target/mode keys rejected); `src/config.rs`
