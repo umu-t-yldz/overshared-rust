@@ -513,6 +513,76 @@ fn render_file_acls(files: &[crate::model::FileEntry]) -> (String, String) {
     (btn, panel)
 }
 
+/// Render the Share Profiles tab (share profiler, layer A): the deterministic per-share purpose +
+/// sensitivity profiles, as one table. Returns `(tab-button, tab-panel)`; empty input yields two
+/// empty strings so the report is byte-for-byte unchanged when a scan produced no profiles (mirrors
+/// [`render_file_acls`] / [`render_scan_diff`]). Rows are sorted by sensitivity descending, then
+/// computer, then share — `r.share_profiles` itself stays in `r.shares` order for diff-friendly
+/// CSV/JSON. The sensitivity cell leads with the numeric score so the existing `parseFloat` column
+/// sort works, and reuses existing badge classes so no CSS is added. `esc()` wraps every dynamic
+/// string.
+fn render_share_profiles(profiles: &[crate::model::ShareProfile]) -> (String, String) {
+    let n = profiles.len();
+    if n == 0 {
+        return (String::new(), String::new());
+    }
+    // Map a band to an existing badge class (no new CSS).
+    let band_badge = |band: &str| match band {
+        "critical" => "high",
+        "high" => "write",
+        "medium" => "read",
+        "low" => "enc",
+        _ => "plain", // minimal (and any unknown)
+    };
+    let mut sorted: Vec<&crate::model::ShareProfile> = profiles.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.sensitivity
+            .cmp(&a.sensitivity)
+            .then(a.computer.cmp(&b.computer))
+            .then(a.share_name.cmp(&b.share_name))
+    });
+    let mut rows = String::new();
+    for p in sorted {
+        let purpose = if let Some(sec) = &p.secondary_purpose {
+            // Render the secondary with its human label (not the raw kebab token); CSV/JSON keep
+            // the token.
+            format!(
+                "{} (+{})",
+                esc(&p.purpose_label),
+                esc(crate::share_profile::purpose_label(sec))
+            )
+        } else {
+            esc(&p.purpose_label)
+        };
+        let why = esc(&p.rationale.join("; "));
+        let _ = write!(
+            rows,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td><span class=\"badge {}\">{}</span> {}</td><td>{}</td><td>{}</td></tr>",
+            esc(&p.computer),
+            esc(&p.share_name),
+            purpose,
+            p.confidence,
+            band_badge(&p.band),
+            p.sensitivity,
+            esc(&p.band),
+            p.exposure_score,
+            why,
+        );
+    }
+    let btn = format!(
+        "\n    <button class=\"tabbtn\" id=\"btn-profiles\" onclick=\"smTab('profiles')\">Share Profiles ({n})</button>"
+    );
+    let body = body_or_empty(rows, 7);
+    let panel = format!(
+        "\n\n  <div class=\"tabsec\" id=\"tab-profiles\">\n    \
+         <input class=\"search\" id=\"f-profiles\" onkeyup=\"smFilter('profiles')\" placeholder=\"Filter share profiles...\">\n    \
+         <table class=\"data\"><thead><tr><th>Computer</th><th>Share</th><th>Purpose</th><th>Confidence</th><th>Sensitivity</th><th>Exposure</th><th>Why</th></tr></thead>\n    <tbody>{body}</tbody></table>\n  </div>",
+        body = body,
+    );
+    (btn, panel)
+}
+
 /// A `<tbody>` row set, or a centered empty-state row spanning `cols` columns.
 fn body_or_empty(rows: String, cols: usize) -> String {
     if rows.is_empty() {
@@ -705,6 +775,9 @@ pub fn write_report(
     // File ACLs tab (--file-acls): empty strings when no per-object ACLs were collected, so the
     // report is byte-for-byte unchanged on a default run (mirrors the Scan Diff tab's pattern).
     let (fileacls_btn, fileacls_panel) = render_file_acls(&r.files);
+    // Share Profiles tab (share profiler, layer A): empty strings when the scan produced no
+    // profiles, so the report is byte-for-byte unchanged in that case (mirrors the File ACLs tab).
+    let (profiles_btn, profiles_panel) = render_share_profiles(&r.share_profiles);
     // --- Reachability table (M-v2.4): who reaches sensitive shares, direct ACE vs broad group ---
     let reach = super::reachability::compute(r);
     let n_reach = reach.rows.len();
@@ -844,7 +917,7 @@ pub fn write_report(
     <button class="tabbtn" id="btn-secrets" onclick="smTab('secrets')">Secrets ({n_sec})</button>
     <button class="tabbtn" id="btn-content" onclick="smTab('content')">Content Rules ({n_content})</button>
     <button class="tabbtn" id="btn-reach" onclick="smTab('reach')">Reachability ({n_reach})</button>
-    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>{diff_btn}{fileacls_btn}
+    <button class="tabbtn" id="btn-computers" onclick="smTab('computers')">Computers ({c_total})</button>{diff_btn}{fileacls_btn}{profiles_btn}
   </div>
 
   <div class="tabsec active" id="tab-findings">
@@ -887,7 +960,7 @@ pub fn write_report(
     <input class="search" id="f-computers" onkeyup="smFilter('computers')" placeholder="Filter computers...">
     <table class="data"><thead><tr><th>Name</th><th>DNS Hostname</th><th>Operating System</th><th>445 Open</th></tr></thead>
     <tbody>{computer_rows}</tbody></table>
-  </div>{diff_panel}{fileacls_panel}
+  </div>{diff_panel}{fileacls_panel}{profiles_panel}
 </div>
 <footer>Generated by overShared &middot; scan started {started} &middot; finished {finished}</footer>
 <script>
@@ -948,6 +1021,8 @@ document.querySelectorAll('table.data th').forEach(function(th) {{
         files_extra_th = files_extra_th,
         fileacls_btn = fileacls_btn,
         fileacls_panel = fileacls_panel,
+        profiles_btn = profiles_btn,
+        profiles_panel = profiles_panel,
         secret_rows = secret_rows,
         content_rows = content_rows,
         n_content = n_content,

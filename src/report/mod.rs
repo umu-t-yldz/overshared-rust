@@ -38,6 +38,7 @@ pub fn write_all(
         &dir.join("reachability.csv"),
         &reachability::compute(results),
     )?;
+    csvout::write_share_profiles(&dir.join("share-profiles.csv"), &results.share_profiles)?;
     csvout::write_insights_summary(&dir.join("insights-summary.csv"), insights)?;
     csvout::write_insights_rollups(&dir.join("insights-rollups.csv"), insights)?;
     html::write_report(&dir.join("OverSharedReport.html"), results, insights, diff)?;

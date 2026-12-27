@@ -23,6 +23,7 @@ use overshared::posture;
 use overshared::ratelimit::RateLimiter;
 use overshared::report;
 use overshared::resume;
+use overshared::share_profile;
 use overshared::smb::{self, SmbCredentials};
 
 fn now() -> String {
@@ -226,7 +227,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     // 5. Report.
-    let results = ScanResults {
+    let mut results = ScanResults {
         domain: cli.domain.clone(),
         computers,
         shares,
@@ -234,9 +235,19 @@ fn main() -> anyhow::Result<()> {
         findings,
         secrets,
         content_matches,
+        share_profiles: Vec::new(),
         started,
         finished: now(),
     };
+
+    // Deterministic, offline per-share purpose + sensitivity profiles (share profiler, layer A).
+    // Pure post-processing with no I/O; always on. The `NoopEnricher` seam is the single call site
+    // a future opt-in LLM backend would replace. Runs before the diff-baseline load and
+    // `insights::compute` so the profiles are part of `results` everywhere downstream.
+    results.share_profiles = share_profile::compute(&results, &share_profile::NoopEnricher);
+    if !results.share_profiles.is_empty() {
+        info!("{} share profile(s)", results.share_profiles.len());
+    }
 
     // Load the diff baseline BEFORE writing output: `--diff` may point at the same directory as
     // `--output`, and `write_all` would otherwise overwrite the baseline results.json with this

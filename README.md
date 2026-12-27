@@ -227,11 +227,13 @@ A profile carries **no secrets or targets**: credential, target, and mode-switch
 ### Outputs (in `--output`)
 
 `computers.csv`, `share-acls.csv`, `share-files.csv`, `interesting-files.csv`, `findings.csv`,
-`secrets.csv`, `insights-summary.csv`, `insights-rollups.csv`, `results.json` (full structured
-dump), and `OverSharedReport.html` (interactive dashboard: summary cards, insight bar-rollups, a
-**ShareGraph** force-directed `computer → share → trustee` relationship graph (dep-free SVG), an
-exposure-by-trustee view, a **prioritised remediation-guidance** section, and searchable/sortable
-Findings / Shares&ACLs / Interesting-Files / Secrets / Computers tabs). Generate a sample dashboard
+`secrets.csv`, `share-profiles.csv` (deterministic per-share **purpose + sensitivity** profiles;
+empty / 0-byte file when there are no profiles), `insights-summary.csv`, `insights-rollups.csv`, `results.json` (full
+structured dump), and `OverSharedReport.html` (interactive dashboard: summary cards, insight
+bar-rollups, a **ShareGraph** force-directed `computer → share → trustee` relationship graph
+(dep-free SVG), an exposure-by-trustee view, a **prioritised remediation-guidance** section, and
+searchable/sortable Findings / Shares&ACLs / Interesting-Files / Secrets / **Share Profiles** /
+Computers tabs). Generate a sample dashboard
 from synthetic data with
 `cargo run -p overshared --example sample_report`. With
 `--compat phs`: `<domain>-Shares-Inventory-All-ACL.csv`, `-Shares-Extracted-Secrets.csv`,

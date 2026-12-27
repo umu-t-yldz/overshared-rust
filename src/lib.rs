@@ -26,5 +26,6 @@ pub mod ratelimit;
 pub mod report;
 pub mod resume;
 pub mod secrets;
+pub mod share_profile;
 pub mod smb;
 pub mod util;

@@ -88,6 +88,7 @@ fn sample_results() -> ScanResults {
             severity: "medium".into(),
             reason: "contains 'password='".into(),
         }],
+        share_profiles: Vec::new(),
         started: "2026-12-03 10:00:00".into(),
         finished: "2026-12-03 10:00:05".into(),
     }
@@ -344,6 +345,113 @@ fn write_all_with_unchanged_diff_shows_empty_state() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn share_profiles_surface_additively_and_redact_secrets() {
+    // With share profiles computed, the Share Profiles tab, share-profiles.csv and the
+    // results.json key all appear — and none of them carries a secret value.
+    use overshared::share_profile::{self, NoopEnricher};
+    let dir = unique_dir("profiles");
+    let mut r = sample_results();
+    r.share_profiles = share_profile::compute(&r, &NoopEnricher);
+    assert!(
+        !r.share_profiles.is_empty(),
+        "the Finance share must produce a profile"
+    );
+    let insights = overshared::insights::compute(&r);
+    report::write_all(&dir, &r, &insights, None).expect("write_all");
+
+    // share-profiles.csv: header + one row carrying the finance purpose and the high band.
+    let csv = std::fs::read_to_string(dir.join("share-profiles.csv")).unwrap();
+    assert!(csv.lines().count() >= 2, "header + one record: {csv}");
+    assert!(csv.contains("finance"), "finance purpose in csv: {csv}");
+    assert!(csv.contains("high"), "high band in csv: {csv}");
+    assert!(
+        !csv.contains("Local*P4ssword!"),
+        "secret value must not reach share-profiles.csv"
+    );
+
+    // HTML tab present and labelled with the count.
+    let html = std::fs::read_to_string(dir.join("OverSharedReport.html")).unwrap();
+    assert!(
+        html.contains("id=\"tab-profiles\""),
+        "profiles panel present"
+    );
+    assert!(html.contains("Share Profiles (1)"), "profiles tab button");
+    // The profiles panel must not carry a secret value.
+    let start = html
+        .find("id=\"tab-profiles\"")
+        .expect("profiles panel present");
+    let end = html.find("<footer").expect("footer present");
+    let panel = &html[start..end];
+    assert!(
+        !panel.contains("Local*P4ssword!"),
+        "profiles panel must not contain a secret value"
+    );
+
+    // results.json gains the share_profiles key with the finance purpose.
+    let json = std::fs::read_to_string(dir.join("results.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).expect("results.json parses");
+    assert_eq!(v["share_profiles"][0]["purpose"], "finance");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn share_profiles_absent_is_byte_stable() {
+    // The negative twin: with no profiles computed, the report has no Share Profiles tab, no
+    // share_profiles JSON key, and a 0-byte share-profiles.csv — and the other CSVs are
+    // byte-identical whether or not profiles are present on the same input.
+    let base = unique_dir("prof_off");
+    let with = unique_dir("prof_on");
+
+    let r_off = sample_results();
+    let insights_off = overshared::insights::compute(&r_off);
+    report::write_all(&base, &r_off, &insights_off, None).expect("write_all off");
+
+    let mut r_on = sample_results();
+    r_on.share_profiles =
+        overshared::share_profile::compute(&r_on, &overshared::share_profile::NoopEnricher);
+    let insights_on = overshared::insights::compute(&r_on);
+    report::write_all(&with, &r_on, &insights_on, None).expect("write_all on");
+
+    // Negative-twin assertions on the no-profiles output.
+    let html = std::fs::read_to_string(base.join("OverSharedReport.html")).unwrap();
+    assert!(
+        !html.contains("id=\"btn-profiles\""),
+        "no profiles tab button"
+    );
+    assert!(!html.contains("id=\"tab-profiles\""), "no profiles panel");
+    let json = std::fs::read_to_string(base.join("results.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(
+        v.get("share_profiles").is_none(),
+        "no share_profiles key when empty"
+    );
+    assert_eq!(
+        std::fs::metadata(base.join("share-profiles.csv"))
+            .unwrap()
+            .len(),
+        0,
+        "share-profiles.csv is 0 bytes when empty"
+    );
+
+    // Byte-stability guard: the unrelated CSVs are identical with vs without profiles.
+    for f in [
+        "findings.csv",
+        "share-acls.csv",
+        "insights-rollups.csv",
+        "insights-summary.csv",
+        "reachability.csv",
+    ] {
+        let a = std::fs::read(base.join(f)).unwrap();
+        let b = std::fs::read(with.join(f)).unwrap();
+        assert_eq!(a, b, "{f} must be byte-identical with vs without profiles");
+    }
+
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::remove_dir_all(&with).ok();
 }
 
 #[test]

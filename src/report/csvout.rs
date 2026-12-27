@@ -7,7 +7,9 @@
 //! construction and are written as-is.
 
 use crate::insights::Insights;
-use crate::model::{Computer, ContentMatch, FileEntry, Finding, SecretFinding, Share};
+use crate::model::{
+    Computer, ContentMatch, FileEntry, Finding, SecretFinding, Share, ShareProfile,
+};
 use crate::util::csv_sanitize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -401,6 +403,75 @@ pub fn write_reachability(
             content_matches: s.content_matches,
             data_exposure: s.data_exposure,
             role: csv_sanitize(s.role.as_deref().unwrap_or("")),
+        })?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ShareProfileRow<'a> {
+    computer: Cow<'a, str>,
+    share_name: Cow<'a, str>,
+    purpose: &'a str,
+    purpose_label: &'a str,
+    confidence: u8,
+    secondary_purpose: &'a str,
+    legacy_role: &'a str,
+    sensitivity: u8,
+    band: &'a str,
+    content_score: u8,
+    exposure_score: u8,
+    rationale: Cow<'a, str>,
+    enrich_source: Cow<'a, str>,
+    enrich_labels: Cow<'a, str>,
+    enrich_note: Cow<'a, str>,
+}
+
+/// Per-share purpose + sensitivity profiles (share profiler, layer A). One row per
+/// [`ShareProfile`]; an empty / 0-byte file when there are no profiles — `csv::Writer` writes the
+/// header lazily on the first `serialize`, so with zero profiles nothing (not even a header) is
+/// written and existing artifacts stay byte-identical. The `enrich_*` columns are included now
+/// (empty for the always-on base) so
+/// the header stays stable when an opt-in LLM backend lands. Scanned-data strings (computer, share,
+/// rationale — it embeds trustee names — and the enrich fields) are formula-sanitized; our own
+/// tool-generated tokens, counts and labels are written as-is.
+pub fn write_share_profiles(path: &Path, profiles: &[ShareProfile]) -> anyhow::Result<()> {
+    let mut w = csv::Writer::from_path(path)?;
+    for p in profiles {
+        // Owned joins live for the whole iteration so the sanitized Cow can borrow them.
+        let rationale_joined = p.rationale.join("; ");
+        let enrich_labels_joined = p
+            .enrichment
+            .as_ref()
+            .map(|e| e.labels.join("; "))
+            .unwrap_or_default();
+        w.serialize(ShareProfileRow {
+            computer: csv_sanitize(&p.computer),
+            share_name: csv_sanitize(&p.share_name),
+            purpose: &p.purpose,
+            purpose_label: &p.purpose_label,
+            confidence: p.confidence,
+            secondary_purpose: p.secondary_purpose.as_deref().unwrap_or(""),
+            legacy_role: p.legacy_role.as_deref().unwrap_or(""),
+            sensitivity: p.sensitivity,
+            band: &p.band,
+            content_score: p.content_score,
+            exposure_score: p.exposure_score,
+            rationale: csv_sanitize(&rationale_joined),
+            enrich_source: csv_sanitize(
+                p.enrichment
+                    .as_ref()
+                    .map(|e| e.source.as_str())
+                    .unwrap_or(""),
+            ),
+            enrich_labels: csv_sanitize(&enrich_labels_joined),
+            enrich_note: csv_sanitize(
+                p.enrichment
+                    .as_ref()
+                    .and_then(|e| e.note.as_deref())
+                    .unwrap_or(""),
+            ),
         })?;
     }
     w.flush()?;
